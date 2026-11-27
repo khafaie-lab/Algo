@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.sp
 import com.example.AuthorProfile
 import com.example.StrategyParams
 import com.example.TradeRecord
+import com.example.network.DataFreshnessState
+import com.example.network.MetaTraderBridgeConfig
 import com.example.ui.theme.*
 
 @Composable
@@ -35,6 +37,15 @@ fun MoreView(
     authorProfile: AuthorProfile = AuthorProfile(),
     selectedSubSection: String = "PARAMS",
     isFa: Boolean,
+    dataFreshness: DataFreshnessState = DataFreshnessState(),
+    bridgeConfig: MetaTraderBridgeConfig = MetaTraderBridgeConfig(),
+    isVerifyingMetaApi: Boolean = false,
+    metaApiVerificationNote: String? = null,
+    isVerifyingAwsBridge: Boolean = false,
+    awsVerificationNote: String? = null,
+    onSaveBridgeConfig: (MetaTraderBridgeConfig) -> Unit = {},
+    onVerifyMetaApi: (token: String, accountId: String) -> Unit = { _, _ -> },
+    onVerifyAwsBridge: (bridgeUrl: String, secret: String) -> Unit = { _, _ -> },
     onSelectSubSection: (String) -> Unit = {},
     onSelectTheme: (AppThemePreset) -> Unit = {},
     onSaveAuthorProfile: (AuthorProfile) -> Unit = {},
@@ -106,7 +117,7 @@ fun MoreView(
                 Text(
                     text = if (isFa) "ریسک و استراتژی" else "Strategy",
                     color = if (selectedSubSection == "PARAMS") AppText else AppTextSecondary,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     fontFamily = MinimalPersianFontFamily
@@ -125,7 +136,7 @@ fun MoreView(
                 Text(
                     text = if (isFa) "سلامت سیستم" else "System",
                     color = if (selectedSubSection == "SYSTEM") AppText else AppTextSecondary,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     fontFamily = MinimalPersianFontFamily
@@ -145,7 +156,7 @@ fun MoreView(
                 Text(
                     text = if (isFa) "درباره و راهنما" else "About & Guide",
                     color = if (selectedSubSection == "ABOUT") AppAccent else AppTextSecondary,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     fontFamily = MinimalPersianFontFamily
@@ -162,6 +173,14 @@ fun MoreView(
                 "PARAMS" -> ParamsView(
                     params = params,
                     isFa = isFa,
+                    bridgeConfig = bridgeConfig,
+                    isVerifyingMetaApi = isVerifyingMetaApi,
+                    metaApiVerificationNote = metaApiVerificationNote,
+                    isVerifyingAwsBridge = isVerifyingAwsBridge,
+                    awsVerificationNote = awsVerificationNote,
+                    onSaveBridgeConfig = onSaveBridgeConfig,
+                    onVerifyMetaApi = onVerifyMetaApi,
+                    onVerifyAwsBridge = onVerifyAwsBridge,
                     onUpdateRisk = onUpdateRisk,
                     onUpdateBalance = onUpdateBalance,
                     onUpdateAtr = onUpdateAtr,
@@ -177,6 +196,7 @@ fun MoreView(
                     trades = trades,
                     params = params,
                     isFa = isFa,
+                    dataFreshness = dataFreshness,
                     onResetData = onResetData
                 )
             }

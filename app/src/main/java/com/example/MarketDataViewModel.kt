@@ -1,30 +1,59 @@
 package com.example
 
-import com.example.network.*
-import com.example.ui.theme.AppThemePreset
-import com.example.ui.theme.ThemeState
-import com.example.ui.theme.paletteFor
 import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.JournalRepository
+import com.example.data.TradeJournalDatabase
+import com.example.network.DataFreshnessState
+import com.example.network.ExchangeSource
+import com.example.network.FreshnessStatus
+import com.example.network.GlobalOhlcvRepository
+import com.example.network.MetaApiBridgeClient
+import com.example.network.MetaApiTradeResult
+import com.example.network.MetaTraderBridgeConfig
+import com.example.network.MetaTraderExecutionMode
+import com.example.network.NobitexConnectionState
+import com.example.network.NobitexRepository
+import com.example.network.NobitexStatusType
+import com.example.network.QuickExecutionStatus
+import com.example.quant.QuantScannerEngine
+import java.util.concurrent.ConcurrentHashMap
+import com.example.ui.theme.AppThemePreset
+import com.example.ui.theme.ThemeState
+import com.example.ui.theme.paletteFor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class TradeStatus {
+    OPEN,
+    WIN,
+    LOSS,
+    BREAKEVEN
+}
 
 data class CryptoCatalogItem(
     val symbol: String,
@@ -34,6 +63,8 @@ data class CryptoCatalogItem(
 )
 
 val SUPPORTED_CRYPTO_CATALOG = listOf(
+    CryptoCatalogItem("XAU/USD", "اونس جهانی طلا", "Global Gold (XAU/USD)", "gold-spot"),
+    CryptoCatalogItem("PAXG", "طلای دیجیتال پکسوس", "PAX Gold", "pax-gold"),
     CryptoCatalogItem("BTC", "بیت‌کوین", "Bitcoin", "bitcoin"),
     CryptoCatalogItem("ETH", "اتریوم", "Ethereum", "ethereum"),
     CryptoCatalogItem("SOL", "سولانا", "Solana", "solana"),
@@ -62,31 +93,32 @@ val SUPPORTED_CRYPTO_CATALOG = listOf(
 
 data class Candle(
     val timestamp: Long,
-    val open: Float,
-    val high: Float,
-    val low: Float,
-    val close: Float,
-    val volume: Float
-)
+    val open: Double,
+    val high: Double,
+    val low: Double,
+    val close: Double,
+    val volume: Double
+) {
+    constructor(
+        timestamp: Long,
+        open: Float,
+        high: Float,
+        low: Float,
+        close: Float,
+        volume: Float
+    ) : this(timestamp, open.toDouble(), high.toDouble(), low.toDouble(), close.toDouble(), volume.toDouble())
+}
 
 data class ChecklistCondition(
     val id: String,
     val title: String,
     val description: String,
     val isPassed: Boolean,
-    val weight: Int // Confluence weight (e.g. 30, 25, 15...)
-)
-
-data class TradeSetup(
-    val type: String, // "LONG" or "SHORT"
-    val entryPrice: String,
-    val stopLoss: String,
-    val takeProfit: String,
-    val riskReward: String
+    val weight: Int
 )
 
 data class AdvisorSetup(
-    val type: String,
+    val type: String, // "LONG", "SHORT", "NO_TRADE"
     val entryPrice: String,
     val stopLoss: String,
     val tp1: String, // 50% exit + move SL to BE
@@ -95,8 +127,17 @@ data class AdvisorSetup(
     val invalidationPrice: String,
     val riskReward: String,
     val confluenceScore: Int,
-    val grade: String, // "A+ GRADE", "B GRADE", "FILTERED"
-    val recommendation: String
+    val grade: String, // "A+ GRADE", "B GRADE", "NO_TRADE", "LOADING", "FILTERED"
+    val recommendation: String,
+    val entryPriceValue: Double = 0.0,
+    val stopLossValue: Double = 0.0,
+    val tp1Value: Double = 0.0,
+    val tp2Value: Double = 0.0,
+    val tp3Value: Double = 0.0,
+    val invalidationValue: Double = 0.0,
+    val playbook: String = "",
+    val suggestedOrderType: String = "MARKET CLOSE",
+    val htfBias: String = "NEUTRAL"
 )
 
 data class OrderBookEntry(
@@ -142,9 +183,18 @@ data class TradeRecord(
     val riskAmount: Double,
     val positionSize: String,
     val pnl: Double,
-    val status: String, // "OPEN", "WIN", "LOSS"
+    val status: TradeStatus = TradeStatus.OPEN,
     val timestamp: String,
-    val riskReward: String
+    val riskReward: String,
+    val entryPriceValue: Double = 0.0,
+    val targetPriceValue: Double = 0.0,
+    val stopLossValue: Double = 0.0,
+    val exitPriceValue: Double? = null,
+    val positionUnits: Double = 0.0,
+    val lotSize: Double = 0.0,
+    val isTomanMarket: Boolean = false,
+    val platform: String = "Simulation",
+    val timestampMs: Long = System.currentTimeMillis()
 )
 
 data class OrderExecutionRequest(
@@ -155,10 +205,18 @@ data class OrderExecutionRequest(
     val tp1: String,
     val tp2: String,
     val tp3: String = "",
-    val riskReward: String = "1:2.8",
+    val riskReward: String = "1:2.0",
     val grade: String = "A+ GRADE",
     val defaultLot: Double = 0.10,
-    val source: String = "سیگنال هوشمند"
+    val source: String = "سیگنال هوشمند",
+    val entryPriceValue: Double = 0.0,
+    val stopLossValue: Double = 0.0,
+    val tp1Value: Double = 0.0,
+    val tp2Value: Double = 0.0,
+    val tp3Value: Double = 0.0,
+    val playbook: String = "",
+    val suggestedOrderType: String = "MARKET CLOSE",
+    val invalidationPrice: String = ""
 )
 
 data class StrategyParams(
@@ -173,29 +231,10 @@ data class StrategyParams(
     val enableVolumeFilter: Boolean = true
 )
 
-data class MarketAnalysisResult(
-    val bias: String,
-    val confidence: Int,
-    val marketStructure: String,
-    val summary: String,
-    val keyLevels: String,
-    val setup: TradeSetup?,
-    val advisorSetup: AdvisorSetup?,
-    val generatedAt: String,
-    val isQuotaFallback: Boolean = false
-)
-
-sealed interface AiAnalysisState {
-    object Idle : AiAnalysisState
-    object Loading : AiAnalysisState
-    data class Success(val result: MarketAnalysisResult) : AiAnalysisState
-    data class Error(val message: String) : AiAnalysisState
-}
-
 sealed interface BacktestLabState {
     object Idle : BacktestLabState
     object Loading : BacktestLabState
-    data class Success(val report: com.example.quant.QuantScannerEngine.DetailedBacktestReport) : BacktestLabState
+    data class Success(val report: QuantScannerEngine.DetailedBacktestReport) : BacktestLabState
     data class Error(val message: String) : BacktestLabState
 }
 
@@ -220,7 +259,7 @@ data class ScannerOpportunity(
     val id: String,
     val symbol: String,
     val timeframe: String, // "1m", "3m", "5m", "15m", "1h", "4h"
-    val direction: String, // "LONG" or "SHORT"
+    val direction: String, // "LONG", "SHORT", "NO_TRADE"
     val entryPrice: String,
     val stopLoss: String,
     val tp1: String,
@@ -228,12 +267,12 @@ data class ScannerOpportunity(
     val tp3: String,
     val riskReward: String,
     val confluenceScore: Int,
-    val grade: String, // "A+ GRADE", "B GRADE", "FILTERED"
+    val grade: String, // "A+ GRADE", "B GRADE", "NO_TRADE", "FILTERED"
     val passedConditions: List<String>,
     val scannedAt: String,
     val isDualConfirmed: Boolean = true,
-    val divergenceType: String = "واگرایی منفی RSI در سقف",
-    val structureBreakType: String = "شکست ساختار (Bearish ChoCH)",
+    val divergenceType: String = "",
+    val structureBreakType: String = "",
     val breakevenPrice: String = "",
     val dataSource: String = "OHLCV Live",
     val candleCount: Int = 0,
@@ -244,12 +283,27 @@ data class ScannerOpportunity(
     val htfBias: String = "NEUTRAL",
     val backtestWinRate: Double? = null,
     val backtestTrades: Int = 0,
-    val backtestProfitFactor: Double? = null
+    val backtestProfitFactor: Double? = null,
+    val entryPriceValue: Double = 0.0,
+    val stopLossValue: Double = 0.0,
+    val tp1Value: Double = 0.0,
+    val tp2Value: Double = 0.0,
+    val tp3Value: Double = 0.0,
+    val riskRewardNumeric: Double = 2.0,
+    val playbook: String = "TREND_PULLBACK",
+    val suggestedOrderType: String = "MARKET CLOSE",
+    val invalidationValue: Double = 0.0,
+    val expiryBars: Int = 1,
+    val backtestExpectancyR: Double? = null,
+    val oosWinRate: Double? = null,
+    val oosExpectancyR: Double? = null,
+    val oosTrades: Int = 0,
+    val sessionBadge: String = "",
+    val atrSpikeRatio: Double = 1.0,
+    val isVolumeAvailable: Boolean = true
 )
 
-fun generateInitialScannerOpportunities(): List<ScannerOpportunity> {
-    return emptyList()
-}
+fun generateInitialScannerOpportunities(): List<ScannerOpportunity> = emptyList()
 
 data class AuthorProfile(
     val name: String = "موسی خفائی",
@@ -258,42 +312,60 @@ data class AuthorProfile(
     val notes: String = "توسعه‌یافته برای تحلیل چندتایم‌فریمی، مدیریت ریسک هوشمند و اعتبارسنجی آماری استراتژی‌های ارز دیجیتال."
 )
 
-fun generateInitialCandles(asset: String = "BTC"): List<Candle> {
-    return emptyList()
-}
-
-
 class MarketDataViewModel : ViewModel() {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    private val metaApiClient = MetaApiBridgeClient(client)
+    private val _metaTraderBridgeConfig = MutableStateFlow(MetaTraderBridgeConfig())
+    val metaTraderBridgeConfig: StateFlow<MetaTraderBridgeConfig> = _metaTraderBridgeConfig.asStateFlow()
+
+    val nobitexRepo = NobitexRepository()
+    private val ohlcvRepo = GlobalOhlcvRepository(
+        nobitexRepo = nobitexRepo,
+        httpClient = client,
+        metaApiBridgeClient = metaApiClient,
+        metaTraderConfigProvider = { _metaTraderBridgeConfig.value }
+    )
+    private var journalRepo: JournalRepository? = null
+
     private val _selectedAsset = MutableStateFlow("BTC")
     val selectedAsset: StateFlow<String> = _selectedAsset.asStateFlow()
 
-    private val _price = MutableStateFlow<String>("$81,438.50")
+    private val _price = MutableStateFlow("--")
     val price: StateFlow<String> = _price.asStateFlow()
 
-    private val _tomanPrice = MutableStateFlow<String>("21,819,000,000 تومان")
+    private val _tomanPrice = MutableStateFlow("--")
     val tomanPrice: StateFlow<String> = _tomanPrice.asStateFlow()
 
-    private val _change = MutableStateFlow<String>("+0.15%")
+    private val _change = MutableStateFlow("--")
     val change: StateFlow<String> = _change.asStateFlow()
 
-    private val _dataSource = MutableStateFlow<String>("سرور نوبیتکس")
+    private val _dataSource = MutableStateFlow("در حال اتصال...")
     val dataSource: StateFlow<String> = _dataSource.asStateFlow()
 
     private val _isLoadingPrice = MutableStateFlow(false)
     val isLoadingPrice: StateFlow<Boolean> = _isLoadingPrice.asStateFlow()
 
-    private val _lastUpdated = MutableStateFlow<String>("لحظاتی پیش")
+    private val _lastUpdated = MutableStateFlow("--")
     val lastUpdated: StateFlow<String> = _lastUpdated.asStateFlow()
 
-    // Real Live Candlesticks Feed - Initialized with full candles immediately
-    private val _candles = MutableStateFlow<List<Candle>>(generateInitialCandles("BTC"))
+    private val _dataFreshness = MutableStateFlow(DataFreshnessState())
+    val dataFreshness: StateFlow<DataFreshnessState> = _dataFreshness.asStateFlow()
+
+    private val _candles = MutableStateFlow<List<Candle>>(emptyList())
     val candles: StateFlow<List<Candle>> = _candles.asStateFlow()
+
+    private val _htfCandles = MutableStateFlow<List<Candle>>(emptyList())
+    val htfCandles: StateFlow<List<Candle>> = _htfCandles.asStateFlow()
 
     private val _isLoadingCandles = MutableStateFlow(false)
     val isLoadingCandles: StateFlow<Boolean> = _isLoadingCandles.asStateFlow()
 
-    // Chart Controls & Indicators
-    private val _chartType = MutableStateFlow("CANDLES") // "CANDLES" or "LINE"
+    private val _chartType = MutableStateFlow("CANDLES")
     val chartType: StateFlow<String> = _chartType.asStateFlow()
 
     private val _chartTimeframe = MutableStateFlow("4h")
@@ -308,100 +380,65 @@ class MarketDataViewModel : ViewModel() {
     private val _showVolume = MutableStateFlow(true)
     val showVolume: StateFlow<Boolean> = _showVolume.asStateFlow()
 
-    // Dual Chart Engine Mode: "BINANCE_TV_CLOUD" (default) or "QUANT_LOCAL"
     private val _chartEngineMode = MutableStateFlow("BINANCE_TV_CLOUD")
     val chartEngineMode: StateFlow<String> = _chartEngineMode.asStateFlow()
 
-    // Language State: "FA" (Persian) by default as requested
     private val _currentLanguage = MutableStateFlow("FA")
     val currentLanguage: StateFlow<String> = _currentLanguage.asStateFlow()
 
-    // Weighted Confluence Checklist
     private val _checklist = MutableStateFlow(
         listOf(
-            ChecklistCondition(
-                id = "ema_cross",
-                title = "Price > EMA 50/200 Cross",
-                description = "Golden cross confirmation on 4H timeframe",
-                isPassed = true,
-                weight = 30
-            ),
-            ChecklistCondition(
-                id = "order_block",
-                title = "HTF Order Block Tapped",
-                description = "4H Bullish POI mitigated with rejection wick",
-                isPassed = true,
-                weight = 25
-            ),
-            ChecklistCondition(
-                id = "rsi_div",
-                title = "RSI (14) Regular Bullish Div",
-                description = "Oversold territory (<35) with higher low on oscillator",
-                isPassed = true,
-                weight = 15
-            ),
-            ChecklistCondition(
-                id = "choch",
-                title = "LTF Change of Character (ChoCH)",
-                description = "15m structure shift breaking previous lower high",
-                isPassed = false,
-                weight = 15
-            ),
-            ChecklistCondition(
-                id = "vol_expansion",
-                title = "Volume Expansion Confirmation",
-                description = "Volume > 1.5x 20-period Moving Average on bounce",
-                isPassed = false,
-                weight = 15
-            )
+            ChecklistCondition("ema_cross", "Price > EMA 50/200 Cross", "Trend structure confirmation", true, 20),
+            ChecklistCondition("order_block", "SMC Order Block / FVG Mitigated", "Institutional liquidity reaction zone", true, 25),
+            ChecklistCondition("rsi_div", "RSI (14) Pivot Divergence", "Wilder RSI exhaustion reversal check", false, 20),
+            ChecklistCondition("choch", "LTF BOS / CHoCH Confirmation", "Confirmed swing structure break", false, 20),
+            ChecklistCondition("vol_expansion", "Volume Expansion (> 1.15x)", "Volume expansion above 20-bar MA", false, 15)
         )
     )
     val checklist: StateFlow<List<ChecklistCondition>> = _checklist.asStateFlow()
 
-    // Advisor Setup State
     private val _advisorSetup = MutableStateFlow<AdvisorSetup?>(null)
     val advisorSetup: StateFlow<AdvisorSetup?> = _advisorSetup.asStateFlow()
-
-    private val _aiAnalysisState = MutableStateFlow<AiAnalysisState>(AiAnalysisState.Idle)
-    val aiAnalysisState: StateFlow<AiAnalysisState> = _aiAnalysisState.asStateFlow()
 
     private val _params = MutableStateFlow(StrategyParams())
     val params: StateFlow<StrategyParams> = _params.asStateFlow()
 
-    // Trade History Log State - Empty by default
     private val _trades = MutableStateFlow<List<TradeRecord>>(emptyList())
     val trades: StateFlow<List<TradeRecord>> = _trades.asStateFlow()
 
-    // Live Nobitex Order Book & Depth State - Null until received from Nobitex API
     private val _nobitexOrderBook = MutableStateFlow<NobitexOrderBook?>(null)
     val nobitexOrderBook: StateFlow<NobitexOrderBook?> = _nobitexOrderBook.asStateFlow()
 
     private val _isLoadingNobitex = MutableStateFlow(false)
     val isLoadingNobitex: StateFlow<Boolean> = _isLoadingNobitex.asStateFlow()
 
-    // Live Theme Switcher State
     private val _themePreset = MutableStateFlow(AppThemePreset.IBKR_OBSIDIAN)
     val themePreset: StateFlow<AppThemePreset> = _themePreset.asStateFlow()
 
-    // Customizable Watchlist Symbols
+    private val _selectedExchangeSource = MutableStateFlow(ExchangeSource.AUTO)
+    val selectedExchangeSource: StateFlow<ExchangeSource> = _selectedExchangeSource.asStateFlow()
+
+    private val _symbolFeedErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val symbolFeedErrors: StateFlow<Map<String, String>> = _symbolFeedErrors.asStateFlow()
+
+    private val _missingTwelveDataKey = MutableStateFlow(false)
+    val missingTwelveDataKey: StateFlow<Boolean> = _missingTwelveDataKey.asStateFlow()
+
     private val _watchlistSymbols = MutableStateFlow(
-        listOf("BTC", "ETH", "SOL", "TON", "DOGE", "USDT/IRT")
+        listOf("XAU/USD", "BTC", "ETH", "PAXG", "SOL", "USDT/IRT")
     )
     val watchlistSymbols: StateFlow<List<String>> = _watchlistSymbols.asStateFlow()
 
-    // Dedicated Multi-Currency Nobitex Rates State - Empty until received from Nobitex
     private val _nobitexMarkets = MutableStateFlow<List<NobitexMarketItem>>(emptyList())
     val nobitexMarkets: StateFlow<List<NobitexMarketItem>> = _nobitexMarkets.asStateFlow()
 
-    private val _serverPriority = MutableStateFlow("در حال اتصال به نوبیتکس...")
+    private val _serverPriority = MutableStateFlow("در حال اتصال به صرافی‌ها...")
     val serverPriority: StateFlow<String> = _serverPriority.asStateFlow()
-
-    val nobitexRepo = NobitexRepository()
 
     private val _nobitexConnectionState = MutableStateFlow(
         NobitexConnectionState(
             status = NobitexStatusType.ERROR_CONNECTING,
-            lastUpdatedTime = "در حال اتصال...",
+            lastUpdatedTime = "--",
             lastUpdatedDate = "",
             isLive = false,
             endpointUsed = "apiv2.nobitex.ir",
@@ -410,8 +447,7 @@ class MarketDataViewModel : ViewModel() {
     )
     val nobitexConnectionState: StateFlow<NobitexConnectionState> = _nobitexConnectionState.asStateFlow()
 
-    // Multi-Timeframe Smart Confluence Scanner
-    private val _scannerOpportunities = MutableStateFlow<List<ScannerOpportunity>>(generateInitialScannerOpportunities())
+    private val _scannerOpportunities = MutableStateFlow<List<ScannerOpportunity>>(emptyList())
     val scannerOpportunities: StateFlow<List<ScannerOpportunity>> = _scannerOpportunities.asStateFlow()
 
     private val _scannerAuditStatus = MutableStateFlow("در حال آماده‌سازی اسکن چندتایم‌فریمی OHLCV...")
@@ -429,17 +465,276 @@ class MarketDataViewModel : ViewModel() {
     private val _selectedScannerTimeframe = MutableStateFlow("ALL")
     val selectedScannerTimeframe: StateFlow<String> = _selectedScannerTimeframe.asStateFlow()
 
-    private val _scannerDirectionFilter = MutableStateFlow("ALL") // "ALL", "LONG", "SHORT"
+    private val _scannerDirectionFilter = MutableStateFlow("ALL")
     val scannerDirectionFilter: StateFlow<String> = _scannerDirectionFilter.asStateFlow()
 
     private val _selectedOppForRiskCalc = MutableStateFlow<ScannerOpportunity?>(null)
+    val selectedOppForRiskCalc: StateFlow<ScannerOpportunity?> = _selectedOppForRiskCalc.asStateFlow()
 
     private val _backtestLabState = MutableStateFlow<BacktestLabState>(BacktestLabState.Idle)
     val backtestLabState: StateFlow<BacktestLabState> = _backtestLabState.asStateFlow()
-    val selectedOppForRiskCalc: StateFlow<ScannerOpportunity?> = _selectedOppForRiskCalc.asStateFlow()
+
+    private val _pendingOrderRequest = MutableStateFlow<OrderExecutionRequest?>(null)
+    val pendingOrderRequest: StateFlow<OrderExecutionRequest?> = _pendingOrderRequest.asStateFlow()
 
     private val _authorProfile = MutableStateFlow(AuthorProfile())
     val authorProfile: StateFlow<AuthorProfile> = _authorProfile.asStateFlow()
+
+    private val _quickExecutionStatus = MutableStateFlow<QuickExecutionStatus>(QuickExecutionStatus.Idle)
+    val quickExecutionStatus: StateFlow<QuickExecutionStatus> = _quickExecutionStatus.asStateFlow()
+
+    private val _isVerifyingMetaApi = MutableStateFlow(false)
+    val isVerifyingMetaApi: StateFlow<Boolean> = _isVerifyingMetaApi.asStateFlow()
+
+    private val _metaApiVerificationNote = MutableStateFlow<String?>(null)
+    val metaApiVerificationNote: StateFlow<String?> = _metaApiVerificationNote.asStateFlow()
+
+    private val _isVerifyingAwsBridge = MutableStateFlow(false)
+    val isVerifyingAwsBridge: StateFlow<Boolean> = _isVerifyingAwsBridge.asStateFlow()
+
+    private val _awsVerificationNote = MutableStateFlow<String?>(null)
+    val awsVerificationNote: StateFlow<String?> = _awsVerificationNote.asStateFlow()
+
+    private val lastQuickExecTimes = ConcurrentHashMap<String, Long>()
+    private var contextAttached = false
+    private var appContext: Context? = null
+    private var backtestJob: Job? = null
+    private var candlesJob: Job? = null
+    private var scannerJob: Job? = null
+    private var realtimeJob: Job? = null
+    private var quickExecJob: Job? = null
+
+    init {
+        fetchRealTimeData()
+        fetchNobitexData()
+        fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+        runSmartScanner()
+    }
+
+    /**
+     * Attaches Android Context for SharedPreferences and Room Trade Journal persistence
+     * while preserving 0-arg ViewModel() constructor for pure JVM unit tests.
+     */
+    fun attachContext(context: Context) {
+        if (contextAttached) return
+        contextAttached = true
+        appContext = context.applicationContext
+        loadAuthorProfile(context)
+        loadMetaTraderBridgeConfig(context)
+        try {
+            val prefs = context.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+            val savedSrcId = prefs.getString("selected_exchange_source", ExchangeSource.AUTO.id)
+            val parsedSource = ExchangeSource.entries.find { it.id == savedSrcId } ?: ExchangeSource.AUTO
+            val loadedSource = if (parsedSource == ExchangeSource.TWELVE_DATA) ExchangeSource.AUTO else parsedSource
+            if (loadedSource != _selectedExchangeSource.value) {
+                _selectedExchangeSource.value = loadedSource
+                fetchRealTimeData()
+                fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+                runSmartScanner()
+            }
+        } catch (e: Exception) {
+            Log.w("MarketData", "Exchange source load failed: ${e.message}")
+        }
+        try {
+            val db = TradeJournalDatabase.getDatabase(context)
+            val repo = JournalRepository(db.journalDao())
+            journalRepo = repo
+            viewModelScope.launch {
+                repo.observeTrades().collect { persisted ->
+                    _trades.value = persisted
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("MarketData", "Room journal initialization failed: ${e.message}")
+        }
+    }
+
+    private fun loadMetaTraderBridgeConfig(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+            val modeId = prefs.getString("mt_exec_mode", MetaTraderExecutionMode.AUTO.id)
+            val mode = MetaTraderExecutionMode.entries.find { it.id == modeId } ?: MetaTraderExecutionMode.AUTO
+            val loadedAwsNote = prefs.getString("mt_aws_status_note", "").orEmpty()
+            _metaTraderBridgeConfig.value = MetaTraderBridgeConfig(
+                executionMode = mode,
+                metaApiToken = prefs.getString("mt_metaapi_token", "").orEmpty(),
+                metaApiAccountId = prefs.getString("mt_metaapi_account_id", "").orEmpty(),
+                metaApiRegion = prefs.getString("mt_metaapi_region", "").orEmpty(),
+                metaApiAccountName = prefs.getString("mt_metaapi_account_name", "").orEmpty(),
+                metaApiConnectionState = prefs.getString("mt_metaapi_conn_state", "").orEmpty(),
+                webhookUrl = prefs.getString("mt_webhook_url", "").orEmpty(),
+                bridgeSecret = prefs.getString("mt_bridge_secret", "").orEmpty(),
+                awsBridgeStatusNote = loadedAwsNote,
+                preferMt5 = prefs.getBoolean("mt_prefer_mt5", true),
+                brokerSuffix = prefs.getString("mt_broker_suffix", "").orEmpty(),
+                useMarketOrderForQuickEntry = prefs.getBoolean("mt_use_market_quick", true),
+                brokerPreset = prefs.getString("mt_broker_preset", "AronMarkets").orEmpty().ifBlank { "AronMarkets" },
+                mt5ServerHint = prefs.getString("mt_server_hint", "AronMarkets-MT5").orEmpty().ifBlank { "AronMarkets-MT5" },
+                preferMetaApiMarketData = prefs.getBoolean("mt_prefer_metaapi_market_data", true)
+            )
+            if (loadedAwsNote.isNotBlank()) {
+                _awsVerificationNote.value = loadedAwsNote
+            }
+        } catch (e: Exception) {
+            Log.w("MarketData", "Failed loading MT5 bridge config: ${e.message}")
+        }
+    }
+
+    fun saveMetaTraderBridgeConfig(config: MetaTraderBridgeConfig) {
+        val prev = _metaTraderBridgeConfig.value
+        val cleaned = config.copy(
+            metaApiToken = config.metaApiToken.trim(),
+            metaApiAccountId = config.metaApiAccountId.trim(),
+            metaApiRegion = config.metaApiRegion.trim(),
+            webhookUrl = config.webhookUrl.trim(),
+            bridgeSecret = config.bridgeSecret.trim(),
+            awsBridgeStatusNote = config.awsBridgeStatusNote.trim(),
+            brokerSuffix = config.brokerSuffix.trim(),
+            brokerPreset = config.brokerPreset.trim().ifBlank { "AronMarkets" },
+            mt5ServerHint = config.mt5ServerHint.trim().ifBlank { "AronMarkets-MT5" }
+        )
+        _metaTraderBridgeConfig.value = cleaned
+        if (cleaned.webhookUrl.isBlank()) {
+            _awsVerificationNote.value = null
+        }
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("mt_exec_mode", cleaned.executionMode.id)
+                    .putString("mt_metaapi_token", cleaned.metaApiToken)
+                    .putString("mt_metaapi_account_id", cleaned.metaApiAccountId)
+                    .putString("mt_metaapi_region", cleaned.metaApiRegion)
+                    .putString("mt_metaapi_account_name", cleaned.metaApiAccountName)
+                    .putString("mt_metaapi_conn_state", cleaned.metaApiConnectionState)
+                    .putString("mt_webhook_url", cleaned.webhookUrl)
+                    .putString("mt_bridge_secret", cleaned.bridgeSecret)
+                    .putString("mt_aws_status_note", cleaned.awsBridgeStatusNote)
+                    .putBoolean("mt_prefer_mt5", cleaned.preferMt5)
+                    .putString("mt_broker_suffix", cleaned.brokerSuffix)
+                    .putBoolean("mt_use_market_quick", cleaned.useMarketOrderForQuickEntry)
+                    .putString("mt_broker_preset", cleaned.brokerPreset)
+                    .putString("mt_server_hint", cleaned.mt5ServerHint)
+                    .putBoolean("mt_prefer_metaapi_market_data", cleaned.preferMetaApiMarketData)
+                    .apply()
+            } catch (e: Exception) {
+                Log.w("MarketData", "Failed saving MT5 bridge config: ${e.message}")
+            }
+        }
+        val marketToggleChanged = prev.preferMetaApiMarketData != cleaned.preferMetaApiMarketData
+        val selfHostedChanged = cleaned.preferMetaApiMarketData && prev.webhookUrl != cleaned.webhookUrl && cleaned.hasSelfHostedBridge
+        if ((cleaned.hasMetaApiCredentials || cleaned.hasSelfHostedBridge) && (marketToggleChanged || selfHostedChanged)) {
+            fetchRealTimeData()
+            fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+            runSmartScanner()
+        }
+    }
+
+    fun verifyAndSaveAwsBridge(bridgeUrl: String, secret: String) {
+        viewModelScope.launch {
+            _isVerifyingAwsBridge.value = true
+            _awsVerificationNote.value = null
+            val normalizedUrl = MetaApiBridgeClient.normalizeBridgeBaseUrl(bridgeUrl)
+            val cleanSecret = secret.trim()
+            val current = _metaTraderBridgeConfig.value
+            val provisional = current.copy(
+                webhookUrl = normalizedUrl,
+                bridgeSecret = cleanSecret
+            )
+            saveMetaTraderBridgeConfig(provisional)
+
+            val result = metaApiClient.verifySelfHostedBridge(normalizedUrl, cleanSecret)
+            result.fold(
+                onSuccess = { statusMsg ->
+                    val updated = _metaTraderBridgeConfig.value.copy(
+                        webhookUrl = normalizedUrl,
+                        bridgeSecret = cleanSecret,
+                        awsBridgeStatusNote = statusMsg
+                    )
+                    saveMetaTraderBridgeConfig(updated)
+                    _awsVerificationNote.value = statusMsg
+                    if (updated.preferMetaApiMarketData) {
+                        fetchRealTimeData()
+                        fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+                        runSmartScanner()
+                    }
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "خطا در اتصال به سرور AWS MT5"
+                    saveMetaTraderBridgeConfig(
+                        _metaTraderBridgeConfig.value.copy(
+                            webhookUrl = normalizedUrl,
+                            bridgeSecret = cleanSecret,
+                            awsBridgeStatusNote = ""
+                        )
+                    )
+                    _awsVerificationNote.value = errMsg
+                }
+            )
+            _isVerifyingAwsBridge.value = false
+        }
+    }
+
+    fun verifyAndSaveMetaApiConnection(token: String, accountId: String) {
+        viewModelScope.launch {
+            _isVerifyingMetaApi.value = true
+            _metaApiVerificationNote.value = null
+            val current = _metaTraderBridgeConfig.value
+            val result = metaApiClient.verifyAccountConnection(token, accountId)
+            result.fold(
+                onSuccess = { info ->
+                    val detectedServer = info.server.ifBlank { current.mt5ServerHint }
+                    val updated = current.copy(
+                        metaApiToken = token.trim(),
+                        metaApiAccountId = info.accountId,
+                        metaApiRegion = info.region,
+                        metaApiAccountName = info.name,
+                        metaApiConnectionState = "${info.platform} • ${info.connectionStatus}",
+                        preferMt5 = !info.platform.equals("MT4", ignoreCase = true),
+                        mt5ServerHint = detectedServer
+                    )
+                    saveMetaTraderBridgeConfig(updated)
+                    _metaApiVerificationNote.value =
+                        "متصل شد: ${info.name} • سرور: $detectedServer (${info.platform} • Region: ${info.region} • ${info.connectionStatus})"
+                    if (updated.preferMetaApiMarketData) {
+                        fetchRealTimeData()
+                        fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+                        runSmartScanner()
+                    }
+                },
+                onFailure = { err ->
+                    _metaApiVerificationNote.value = err.message ?: "خطا در تایید اتصال MetaApi"
+                }
+            )
+            _isVerifyingMetaApi.value = false
+        }
+    }
+
+    fun clearQuickExecutionStatus() {
+        _quickExecutionStatus.value = QuickExecutionStatus.Idle
+    }
+
+    fun setExchangeSource(source: ExchangeSource) {
+        val changed = _selectedExchangeSource.value != source
+        _selectedExchangeSource.value = source
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("selected_exchange_source", source.id)
+                    .apply()
+            } catch (_: Exception) {}
+        }
+        if (changed) {
+            _symbolFeedErrors.value = emptyMap()
+            _nobitexMarkets.value = emptyList()
+            _candles.value = emptyList()
+            _scannerOpportunities.value = emptyList()
+            fetchRealTimeData()
+            fetchCandles(_selectedAsset.value, _chartTimeframe.value)
+            runSmartScanner()
+        }
+    }
 
     fun loadAuthorProfile(context: Context) {
         try {
@@ -481,6 +776,50 @@ class MarketDataViewModel : ViewModel() {
         }
     }
 
+    private fun currentUsdtTomanRate(): Double {
+        return _nobitexMarkets.value.find { it.symbol == "USDT/IRT" }?.priceToman
+            ?.takeIf { it > 0.0 }
+            ?: _nobitexOrderBook.value
+                ?.takeIf { it.symbol.contains("USDT", ignoreCase = true) && it.lastTradePrice > 0.0 }
+                ?.lastTradePrice
+            ?: 0.0
+    }
+
+    private fun parseNumericPrice(raw: String?): Double? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw
+            .replace("$", "")
+            .replace("تومان", "")
+            .replace("ت", "")
+            .replace(",", "")
+            .trim()
+        return cleaned.toDoubleOrNull()?.takeIf { it > 0.0 }
+    }
+
+    private fun formatAssetPrice(value: Double, isToman: Boolean): String {
+        if (value <= 0.0) return "--"
+        return if (isToman) {
+            String.format(Locale.US, "%,.0f تومان", value)
+        } else {
+            when {
+                value < 0.01 -> String.format(Locale.US, "$%.6f", value)
+                value < 1.0 -> String.format(Locale.US, "$%.4f", value)
+                else -> String.format(Locale.US, "$%,.2f", value)
+            }
+        }
+    }
+
+    private fun computeRecommendedLot(symbol: String, entry: Double, stopLoss: Double): Double {
+        val spec = QuantScannerEngine.instrumentSpecFor(symbol)
+        val effectiveRiskPct = if (spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD) {
+            min(_params.value.riskPerTradePercent, spec.beginnerMaxRiskPct)
+        } else {
+            _params.value.riskPerTradePercent
+        }
+        val riskUsd = _params.value.accountBalance * (effectiveRiskPct / 100.0)
+        return QuantScannerEngine.calculateMtLotSize(riskUsd, entry, stopLoss, spec).clampedLots
+    }
+
     fun openRiskCalculator(opp: ScannerOpportunity?) {
         _selectedOppForRiskCalc.value = opp
     }
@@ -488,9 +827,6 @@ class MarketDataViewModel : ViewModel() {
     fun closeRiskCalculator() {
         _selectedOppForRiskCalc.value = null
     }
-
-    private val _pendingOrderRequest = MutableStateFlow<OrderExecutionRequest?>(null)
-    val pendingOrderRequest: StateFlow<OrderExecutionRequest?> = _pendingOrderRequest.asStateFlow()
 
     fun openOrderConfirmation(request: OrderExecutionRequest) {
         _pendingOrderRequest.value = request
@@ -501,9 +837,16 @@ class MarketDataViewModel : ViewModel() {
     }
 
     fun requestOrderFromOpportunity(opp: ScannerOpportunity) {
+        val entryNum = if (opp.entryPriceValue > 0.0) opp.entryPriceValue else parseNumericPrice(opp.entryPrice) ?: 0.0
+        val slNum = if (opp.stopLossValue > 0.0) opp.stopLossValue else parseNumericPrice(opp.stopLoss) ?: 0.0
+        val tp1Num = if (opp.tp1Value > 0.0) opp.tp1Value else parseNumericPrice(opp.tp1) ?: 0.0
+        val tp2Num = if (opp.tp2Value > 0.0) opp.tp2Value else parseNumericPrice(opp.tp2) ?: 0.0
+        val tp3Num = if (opp.tp3Value > 0.0) opp.tp3Value else parseNumericPrice(opp.tp3) ?: 0.0
+        val lot = computeRecommendedLot(opp.symbol, entryNum, slNum)
+
         _pendingOrderRequest.value = OrderExecutionRequest(
             symbol = opp.symbol,
-            direction = opp.direction,
+            direction = if (opp.direction == "NO_TRADE") "LONG" else opp.direction,
             entryPrice = opp.entryPrice,
             stopLoss = opp.stopLoss,
             tp1 = opp.tp1,
@@ -511,25 +854,64 @@ class MarketDataViewModel : ViewModel() {
             tp3 = opp.tp3,
             riskReward = opp.riskReward,
             grade = opp.grade,
-            defaultLot = 0.10,
-            source = "اسکنر کانفلوئنس هوشمند"
+            defaultLot = lot,
+            source = "اسکنر کوانتوم (${opp.playbook})",
+            entryPriceValue = entryNum,
+            stopLossValue = slNum,
+            tp1Value = tp1Num,
+            tp2Value = tp2Num,
+            tp3Value = tp3Num,
+            playbook = opp.playbook,
+            suggestedOrderType = opp.suggestedOrderType,
+            invalidationPrice = if (opp.invalidationValue > 0.0) {
+                formatAssetPrice(opp.invalidationValue, opp.symbol.contains("IRT"))
+            } else ""
         )
     }
 
     fun requestOrderFromAdvisor(asset: String, price: String, setup: AdvisorSetup) {
+        val entryNum = if (setup.entryPriceValue > 0.0) setup.entryPriceValue else parseNumericPrice(price) ?: 0.0
+        val slNum = if (setup.stopLossValue > 0.0) setup.stopLossValue else parseNumericPrice(setup.stopLoss) ?: 0.0
+        val lot = computeRecommendedLot(asset, entryNum, slNum)
+
         _pendingOrderRequest.value = OrderExecutionRequest(
             symbol = asset,
-            direction = setup.type,
-            entryPrice = price,
+            direction = if (setup.type == "NO_TRADE") "LONG" else setup.type,
+            entryPrice = if (setup.entryPriceValue > 0.0) setup.entryPrice else price,
             stopLoss = setup.stopLoss,
             tp1 = setup.tp1,
             tp2 = setup.tp2,
             tp3 = setup.tp3,
             riskReward = setup.riskReward,
             grade = setup.grade,
-            defaultLot = 0.10,
-            source = "مشاور پرایس‌اکشن اسمارت‌مانی"
+            defaultLot = lot,
+            source = "مشاور پرایس‌اکشن اسمارت‌مانی",
+            entryPriceValue = entryNum,
+            stopLossValue = slNum,
+            tp1Value = setup.tp1Value,
+            tp2Value = setup.tp2Value,
+            tp3Value = setup.tp3Value,
+            playbook = setup.playbook,
+            suggestedOrderType = setup.suggestedOrderType,
+            invalidationPrice = setup.invalidationPrice
         )
+    }
+
+    fun evaluateOrderGuardrails(symbol: String, direction: String): QuantScannerEngine.PortfolioGuardrailResult {
+        val currentTrades = _trades.value
+        val openTrades = currentTrades.filter { it.status == TradeStatus.OPEN }
+        val closedTrades = currentTrades.filter { it.status != TradeStatus.OPEN }
+        return QuantScannerEngine.evaluatePortfolioGuardrails(
+            openTrades = openTrades,
+            closedTrades = closedTrades,
+            newSymbol = symbol,
+            newDirection = direction,
+            accountBalance = _params.value.accountBalance
+        )
+    }
+
+    fun checkCurrentOrderBookLiquidity(): QuantScannerEngine.LiquidityCheckResult {
+        return QuantScannerEngine.checkOrderBookLiquidity(_nobitexOrderBook.value)
     }
 
     fun calculateRiskParameters(
@@ -542,15 +924,15 @@ class MarketDataViewModel : ViewModel() {
         isShort: Boolean
     ): PositionCalculationResult {
         val riskAmount = equity * (riskPct / 100.0)
-        val stopDist = kotlin.math.abs(entry - sl)
-        val stopDistPct = if (entry > 0) (stopDist / entry) * 100.0 else 0.0
-        val units = if (stopDist > 0) riskAmount / stopDist else 0.0
+        val stopDist = abs(entry - sl)
+        val stopDistPct = if (entry > 0.0) (stopDist / entry) * 100.0 else 0.0
+        val units = if (stopDist > 0.0) riskAmount / stopDist else 0.0
         val totalVal = units * entry
-        val tp1Dist = kotlin.math.abs(tp1 - entry)
-        val tp2Dist = kotlin.math.abs(tp2 - entry)
+        val tp1Dist = abs(tp1 - entry)
+        val tp2Dist = abs(tp2 - entry)
         val tp1Profit = units * tp1Dist
         val tp2Profit = units * tp2Dist
-        val rr = if (stopDist > 0) String.format(Locale.US, "1:%.1f", tp1Dist / stopDist) else "1:2.5"
+        val rr = if (stopDist > 0.0) String.format(Locale.US, "1:%.1f", tp1Dist / stopDist) else "1:2.0"
         val beRule = "به محض رسیدن قیمت به TP1، حد ضرر را به نقطه ورود (Break-even) منتقل کنید تا ریسک معامله صفر شود."
 
         return PositionCalculationResult(
@@ -571,23 +953,15 @@ class MarketDataViewModel : ViewModel() {
         )
     }
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
-        .build()
-
-    init {
-        updateAdvisorSetupFromChecklist()
-        fetchRealTimeData()
-        fetchNobitexData()
-        fetchCandles(_selectedAsset.value, _chartTimeframe.value)
-        runSmartScanner()
-    }
-
     fun setScannerTimeframe(tf: String) {
         val changed = _selectedScannerTimeframe.value != tf
         _selectedScannerTimeframe.value = tf
-        if (changed && tf != "ALL" && _scannerOpportunities.value.none { it.timeframe.equals(tf, ignoreCase = true) }) {
+        val needsScan = when (tf) {
+            "ALL" -> false
+            "SCALP" -> _scannerOpportunities.value.none { it.timeframe in setOf("1m", "3m", "5m") }
+            else -> _scannerOpportunities.value.none { it.timeframe.equals(tf, ignoreCase = true) }
+        }
+        if (changed && needsScan) {
             runSmartScanner()
         }
     }
@@ -613,250 +987,50 @@ class MarketDataViewModel : ViewModel() {
         }
     }
 
-    private suspend fun fetchOhlcvCandlesSync(
-        asset: String,
-        interval: String,
-        limit: Int = 260
-    ): Pair<List<Candle>, String> {
-        val stepSec = when (interval.lowercase()) {
-            "1m" -> 60L
-            "3m" -> 180L
-            "5m" -> 300L
-            "15m" -> 900L
-            "1h" -> 3600L
-            "4h" -> 14400L
-            "1d" -> 86400L
-            else -> 14400L
-        }
-        val toSec = System.currentTimeMillis() / 1000
-        val fromSec = toSec - (limit * stepSec)
-        val querySymbol = if (asset == "USDT/IRT") "USDTIRT" else "${asset}USDT"
-        val nobitexResolution = when (interval.lowercase()) {
-            "1m" -> "1"
-            "3m" -> "3"
-            "5m" -> "5"
-            "15m" -> "15"
-            "1h" -> "60"
-            "4h" -> "240"
-            "1d" -> "D"
-            else -> "240"
-        }
-
-        // For crypto pairs, prioritize high-liquidity global OHLCV endpoints (Bybit/OKX/KuCoin/Binance),
-        // and for USDT/IRT prioritize Nobitex UDF.
-        if (asset == "USDT/IRT") {
-            try {
-                val (udfResp, _) = nobitexRepo.getUdfHistory(
-                    symbol = querySymbol,
-                    resolution = nobitexResolution,
-                    toSec = toSec,
-                    fromSec = fromSec,
-                    countback = limit
-                )
-                if (udfResp != null && udfResp.status == "ok" && !udfResp.timestamps.isNullOrEmpty()) {
-                    val tList = udfResp.timestamps
-                    val oList = udfResp.opens ?: emptyList()
-                    val hList = udfResp.highs ?: emptyList()
-                    val lList = udfResp.lows ?: emptyList()
-                    val cList = udfResp.closes ?: emptyList()
-                    val vList = udfResp.volumes ?: emptyList()
-                    val parsed = mutableListOf<Candle>()
-                    for (i in tList.indices) {
-                        val ts = tList[i] * 1000L
-                        var o = oList.getOrNull(i)?.toFloat() ?: 0f
-                        var h = hList.getOrNull(i)?.toFloat() ?: o
-                        var l = lList.getOrNull(i)?.toFloat() ?: o
-                        var c = cList.getOrNull(i)?.toFloat() ?: o
-                        val v = vList.getOrNull(i)?.toFloat() ?: 100f
-                        if (o > 500000f) o /= 10f
-                        if (h > 500000f) h /= 10f
-                        if (l > 500000f) l /= 10f
-                        if (c > 500000f) c /= 10f
-                        if (o > 0f && h > 0f) parsed.add(Candle(ts, o, h, l, c, v))
-                    }
-                    val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                    if (sorted.size >= 40) return sorted to "Nobitex UDF"
-                }
-            } catch (_: Exception) {}
-            return emptyList<Candle>() to "Offline"
-        }
-
-        // 1. Bybit Spot V5
-        try {
-            val bybitInterval = when (interval.lowercase()) {
-                "1m" -> "1"
-                "3m" -> "3"
-                "5m" -> "5"
-                "15m" -> "15"
-                "1h" -> "60"
-                "4h" -> "240"
-                "1d" -> "D"
-                else -> "240"
-            }
-            val url = "https://api.bybit.com/v5/market/kline?category=spot&symbol=${asset}USDT&interval=$bybitInterval&limit=$limit"
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val root = JSONObject(resp.body?.string() ?: "")
-                val arr = root.optJSONObject("result")?.optJSONArray("list")
-                if (arr != null && arr.length() >= 40) {
-                    val parsed = mutableListOf<Candle>()
-                    for (i in 0 until arr.length()) {
-                        val row = arr.getJSONArray(i)
-                        val ts = row.optString(0).toLongOrNull() ?: 0L
-                        val o = row.optString(1).toFloatOrNull() ?: 0f
-                        val h = row.optString(2).toFloatOrNull() ?: 0f
-                        val l = row.optString(3).toFloatOrNull() ?: 0f
-                        val c = row.optString(4).toFloatOrNull() ?: 0f
-                        val v = row.optString(5).toFloatOrNull() ?: 0f
-                        if (ts > 0L && o > 0f && h > 0f) parsed.add(Candle(ts, o, h, l, c, v))
-                    }
-                    val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                    if (sorted.size >= 40) return sorted to "Bybit Spot OHLCV"
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 2. OKX V5 (supports pagination via `after` for > 300 bars up to `limit`)
-        try {
-            val okxBar = when (interval.lowercase()) {
-                "1m" -> "1m"
-                "3m" -> "3m"
-                "5m" -> "5m"
-                "15m" -> "15m"
-                "1h" -> "1H"
-                "4h" -> "4H"
-                "1d" -> "1Dutc"
-                else -> "4H"
-            }
-            val allOkx = mutableListOf<Candle>()
-            var afterCursor: Long? = null
-            val pagesNeeded = ((limit + 299) / 300).coerceIn(1, 4)
-            for (page in 0 until pagesNeeded) {
-                val pageLimit = minOf(300, limit - allOkx.size).coerceAtLeast(100)
-                val afterParam = if (afterCursor != null) "&after=$afterCursor" else ""
-                val url = "https://www.okx.com/api/v5/market/candles?instId=${asset}-USDT&bar=$okxBar&limit=$pageLimit$afterParam"
-                val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                val resp = client.newCall(req).execute()
-                if (!resp.isSuccessful) break
-                val root = JSONObject(resp.body?.string() ?: "")
-                val arr = root.optJSONArray("data") ?: break
-                if (arr.length() == 0) break
-                var oldestTs = Long.MAX_VALUE
-                for (i in 0 until arr.length()) {
-                    val row = arr.getJSONArray(i)
-                    val ts = row.optString(0).toLongOrNull() ?: 0L
-                    val o = row.optString(1).toFloatOrNull() ?: 0f
-                    val h = row.optString(2).toFloatOrNull() ?: 0f
-                    val l = row.optString(3).toFloatOrNull() ?: 0f
-                    val c = row.optString(4).toFloatOrNull() ?: 0f
-                    val v = row.optString(5).toFloatOrNull() ?: 0f
-                    if (ts > 0L && o > 0f && h > 0f) {
-                        allOkx.add(Candle(ts, o, h, l, c, v))
-                        if (ts < oldestTs) oldestTs = ts
-                    }
-                }
-                if (oldestTs == Long.MAX_VALUE || allOkx.size >= limit) break
-                afterCursor = oldestTs
-            }
-            val sorted = allOkx.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-            if (sorted.size >= 40) return sorted.takeLast(limit) to "OKX Spot OHLCV"
-        } catch (_: Exception) {}
-
-        // 3. KuCoin
-        try {
-            val kcType = when (interval.lowercase()) {
-                "1m" -> "1min"
-                "3m" -> "3min"
-                "5m" -> "5min"
-                "15m" -> "15min"
-                "1h" -> "1hour"
-                "4h" -> "4hour"
-                "1d" -> "1day"
-                else -> "1hour"
-            }
-            val url = "https://api.kucoin.com/api/v1/market/candles?symbol=${asset}-USDT&type=$kcType&startAt=$fromSec&endAt=$toSec"
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val root = JSONObject(resp.body?.string() ?: "")
-                val arr = root.optJSONArray("data")
-                if (arr != null && arr.length() >= 40) {
-                    val parsed = mutableListOf<Candle>()
-                    for (i in 0 until arr.length()) {
-                        val item = arr.getJSONArray(i)
-                        val tSec = item.optLong(0)
-                        val o = item.optString(1).toFloatOrNull() ?: 0f
-                        val c = item.optString(2).toFloatOrNull() ?: 0f
-                        val h = item.optString(3).toFloatOrNull() ?: 0f
-                        val l = item.optString(4).toFloatOrNull() ?: 0f
-                        val v = item.optString(5).toFloatOrNull() ?: 0f
-                        if (tSec > 0L && o > 0f && h > 0f) parsed.add(Candle(tSec * 1000L, o, h, l, c, v))
-                    }
-                    val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                    if (sorted.size >= 40) return sorted to "KuCoin OHLCV"
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 4. Binance Spot
-        try {
-            val url = "https://api.binance.com/api/v3/klines?symbol=${asset}USDT&interval=$interval&limit=$limit"
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val arr = JSONArray(resp.body?.string() ?: "[]")
-                if (arr.length() >= 40) {
-                    val parsed = mutableListOf<Candle>()
-                    for (i in 0 until arr.length()) {
-                        val k = arr.getJSONArray(i)
-                        val t = k.optLong(0)
-                        val o = k.optString(1).toFloatOrNull() ?: 0f
-                        val h = k.optString(2).toFloatOrNull() ?: 0f
-                        val l = k.optString(3).toFloatOrNull() ?: 0f
-                        val c = k.optString(4).toFloatOrNull() ?: 0f
-                        val v = k.optString(5).toFloatOrNull() ?: 0f
-                        if (t > 0L && o > 0f && h > 0f) parsed.add(Candle(t, o, h, l, c, v))
-                    }
-                    val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                    if (sorted.size >= 40) return sorted to "Binance OHLCV"
-                }
-            }
-        } catch (_: Exception) {}
-
-        return emptyList<Candle>() to "Unavailable"
-    }
-
     fun runSmartScanner() {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (_isScanning.value) return@launch
+        scannerJob?.cancel()
+        scannerJob = viewModelScope.launch(Dispatchers.IO) {
             _isScanning.value = true
-            _scannerAuditStatus.value = "در حال دریافت کندل‌های واقعی چندتایم‌فریمی (OHLCV) و اجرای بک‌تست..."
+            val activeSource = _selectedExchangeSource.value
+            _scannerAuditStatus.value = "در حال اسکن کندل‌های بسته‌شده (${activeSource.labelFa}) با اولویت اونس طلا (XAU/USD)..."
 
             val currentParams = _params.value
-            val symbolsToScan = _watchlistSymbols.value.take(8)
+            val symbolsToScan = (listOf("XAU/USD") + _watchlistSymbols.value).distinct().take(8)
             val selectedTf = _selectedScannerTimeframe.value
-            val targetTimeframes = if (selectedTf == "ALL") {
-                listOf("15m", "1h", "4h")
-            } else {
-                listOf(selectedTf, com.example.quant.QuantScannerEngine.htfFor(selectedTf)).distinct()
+            val ltfTargets = when (selectedTf) {
+                "ALL" -> listOf("3m", "5m", "15m", "1h", "4h")
+                "SCALP" -> listOf("1m", "3m", "5m")
+                else -> listOf(selectedTf)
             }
+            val usdtTomanRef = currentUsdtTomanRate()
 
             try {
-                // Pre-fetch all required (symbol, timeframe) candles once in parallel
                 val neededPairs = mutableSetOf<Pair<String, String>>()
                 for (sym in symbolsToScan) {
-                    for (tf in targetTimeframes) {
+                    val isGold = ohlcvRepo.isGoldSymbol(sym)
+                    val symTfs = if (isGold && activeSource == ExchangeSource.TWELVE_DATA && selectedTf == "ALL") {
+                        listOf("3m", "15m", "1h")
+                    } else {
+                        ltfTargets
+                    }
+                    for (tf in symTfs) {
                         neededPairs.add(sym to tf)
-                        neededPairs.add(sym to com.example.quant.QuantScannerEngine.htfFor(tf))
+                        neededPairs.add(sym to QuantScannerEngine.htfFor(tf))
                     }
                 }
 
-                val candleMap = mutableMapOf<Pair<String, String>, Pair<List<Candle>, String>>()
+                val candleMap = mutableMapOf<Pair<String, String>, com.example.network.OhlcvFetchResult>()
                 coroutineScope {
                     val jobs = neededPairs.map { pair ->
                         async {
-                            pair to fetchOhlcvCandlesSync(pair.first, pair.second, limit = 260)
+                            val res = ohlcvRepo.fetchOhlcvCandles(
+                                asset = pair.first,
+                                interval = pair.second,
+                                limit = 300,
+                                usdtTomanReference = usdtTomanRef,
+                                sourceFilter = activeSource
+                            )
+                            pair to res
                         }
                     }
                     jobs.forEach { deferred ->
@@ -865,23 +1039,31 @@ class MarketDataViewModel : ViewModel() {
                     }
                 }
 
-                val ltfTargets = if (selectedTf == "ALL") listOf("15m", "1h", "4h") else listOf(selectedTf)
+                val updatedErrors = _symbolFeedErrors.value.toMutableMap()
                 val evaluatedList = mutableListOf<ScannerOpportunity>()
                 val timeNowLabel = SimpleDateFormat("HH:mm", Locale.US).format(Date())
 
                 for (sym in symbolsToScan) {
                     for (tf in ltfTargets) {
-                        val (ltfCandles, ltfSource) = candleMap[sym to tf] ?: continue
-                        if (ltfCandles.size < 40) continue
-                        val htfTf = com.example.quant.QuantScannerEngine.htfFor(tf)
-                        val (htfCandles, _) = candleMap[sym to htfTf] ?: (emptyList<Candle>() to "")
+                        val ltfRes = candleMap[sym to tf] ?: continue
+                        if (activeSource == ExchangeSource.TWELVE_DATA && ltfRes.isMissingApiKey) {
+                            _missingTwelveDataKey.value = true
+                        }
+                        if (ltfRes.candles.size < 40) {
+                            ltfRes.errorMessage?.let { msg -> updatedErrors[sym] = msg }
+                            continue
+                        } else {
+                            updatedErrors.remove(sym)
+                        }
+                        val htfTf = QuantScannerEngine.htfFor(tf)
+                        val htfCandles = candleMap[sym to htfTf]?.candles ?: emptyList()
 
-                        val opp = com.example.quant.QuantScannerEngine.analyzeAssetTimeframe(
+                        val opp = QuantScannerEngine.analyzeAssetTimeframe(
                             symbol = sym,
                             timeframe = tf,
-                            ltfCandles = ltfCandles,
+                            ltfCandles = ltfRes.candles,
                             htfCandles = htfCandles,
-                            dataSource = ltfSource,
+                            dataSource = ltfRes.source,
                             params = currentParams,
                             scannedAtLabel = timeNowLabel
                         )
@@ -890,22 +1072,34 @@ class MarketDataViewModel : ViewModel() {
                         }
                     }
                 }
+                _symbolFeedErrors.value = updatedErrors
 
-                val ranked = evaluatedList.sortedByDescending {
-                    it.confluenceScore + ((it.backtestWinRate ?: 50.0) * 0.25)
-                }
+                val ranked = evaluatedList.sortedWith(
+                    compareByDescending<ScannerOpportunity> { opp ->
+                        val isGold = ohlcvRepo.isGoldSymbol(opp.symbol) || opp.symbol.equals("PAXG", ignoreCase = true)
+                        when {
+                            isGold && opp.direction != "NO_TRADE" -> 3
+                            opp.direction != "NO_TRADE" -> 2
+                            isGold -> 1
+                            else -> 0
+                        }
+                    }.thenByDescending { it.confluenceScore + ((it.backtestExpectancyR ?: 0.0) * 15.0) }
+                )
 
                 _scannerOpportunities.value = ranked
+                val activeCount = ranked.count { it.direction != "NO_TRADE" }
                 _scannerAuditStatus.value = if (ranked.isNotEmpty()) {
-                    val avgWin = ranked.mapNotNull { it.backtestWinRate }.takeIf { it.isNotEmpty() }?.average()
-                    val winText = if (avgWin != null) " • میانگین Win Rate تاریخی: ${String.format(Locale.US, "%.1f%%", avgWin)}" else ""
-                    "تحلیل واقعی ${ranked.size} موقعیت از ${symbolsToScan.size} ارز (Bybit/OKX/Nobitex OHLCV)$winText"
+                    val avgExp = ranked.mapNotNull { it.backtestExpectancyR }.takeIf { it.isNotEmpty() }?.average()
+                    val expText = if (avgExp != null) " • میانگین Expectancy: ${String.format(Locale.US, "%+.2fR", avgExp)}" else ""
+                    "اسکن ${activeSource.labelFa}: $activeCount موقعیت فعال (${ranked.size} تحلیل روی کندل بسته‌شده)$expText"
                 } else {
-                    "خطا در دریافت کندل‌های زنده OHLCV از صرافی‌ها (اتصال اینترنت را بررسی کنید؛ هیچ سیگنال جعلی ساخته نشد)."
+                    "داده کندلی از ${activeSource.labelFa} دریافت نشد — منبع داده یا دسترسی شبکه را بررسی کنید."
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Log.w("QuantScanner", "MTF scanner error: ${e.message}")
-                _scannerAuditStatus.value = "خطا در اجرای اسکنر چندتایم‌فریمی: ${e.message}"
+                _scannerAuditStatus.value = "خطا در اجرای اسکنر چندتایم‌فریمی: ${e.message ?: "نامشخص"}"
             } finally {
                 _isScanning.value = false
             }
@@ -913,6 +1107,8 @@ class MarketDataViewModel : ViewModel() {
     }
 
     fun clearBacktestLabState() {
+        backtestJob?.cancel()
+        backtestJob = null
         _backtestLabState.value = BacktestLabState.Idle
     }
 
@@ -925,53 +1121,77 @@ class MarketDataViewModel : ViewModel() {
         targetRr: Double = 2.0,
         directionFilter: String = "ALL"
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        backtestJob?.cancel()
+        backtestJob = viewModelScope.launch(Dispatchers.IO) {
             _backtestLabState.value = BacktestLabState.Loading
             try {
-                val htfTf = com.example.quant.QuantScannerEngine.htfFor(timeframe)
+                val htfTf = QuantScannerEngine.htfFor(timeframe)
                 val safeLimit = candleLimit.coerceIn(150, 1000)
+                val usdtRef = currentUsdtTomanRate()
+                val activeSource = _selectedExchangeSource.value
 
-                var ltfResult: Pair<List<Candle>, String> = emptyList<Candle>() to ""
-                var htfResult: Pair<List<Candle>, String> = emptyList<Candle>() to ""
-                coroutineScope {
-                    val ltfJob = async { fetchOhlcvCandlesSync(symbol, timeframe, limit = safeLimit) }
-                    val htfJob = async { fetchOhlcvCandlesSync(symbol, htfTf, limit = minOf(500, safeLimit)) }
-                    ltfResult = ltfJob.await()
-                    htfResult = htfJob.await()
+                val fetchedPair = kotlinx.coroutines.withTimeoutOrNull(25_000L) {
+                    coroutineScope {
+                        val ltfJob = async {
+                            ohlcvRepo.fetchOhlcvCandles(symbol, timeframe, safeLimit, usdtRef, activeSource)
+                        }
+                        val htfJob = async {
+                            ohlcvRepo.fetchOhlcvCandles(symbol, htfTf, minOf(600, safeLimit), usdtRef, activeSource)
+                        }
+                        ltfJob.await() to htfJob.await()
+                    }
                 }
 
-                val (ltfCandles, source) = ltfResult
-                val (htfCandles, _) = htfResult
-                if (ltfCandles.size < 80) {
+                if (fetchedPair == null) {
                     _backtestLabState.value = BacktestLabState.Error(
-                        "داده کندلی کافی برای $symbol ($timeframe) دریافت نشد (تعداد دریافتی: ${ltfCandles.size}). اتصال شبکه را بررسی کنید."
+                        "زمان دریافت داده‌های تاریخی برای $symbol از ${activeSource.labelFa} به پایان رسید. لطفاً منبع داده یا اتصال شبکه را بررسی کنید."
                     )
                     return@launch
                 }
 
+                val (ltfRes, htfRes) = fetchedPair
+
+                if (ltfRes.isMissingApiKey) {
+                    _missingTwelveDataKey.value = true
+                }
+
+                if (ltfRes.candles.size < 80) {
+                    val detail = ltfRes.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: "داده کندلی کافی برای $symbol ($timeframe) از ${activeSource.labelFa} دریافت نشد (${ltfRes.candles.size} کندل)."
+                    _backtestLabState.value = BacktestLabState.Error(detail)
+                    return@launch
+                }
+
                 val p = _params.value
-                val report = com.example.quant.QuantScannerEngine.runDetailedBacktest(
-                    symbol = symbol,
-                    timeframe = timeframe,
-                    ltfCandles = ltfCandles,
-                    htfCandles = htfCandles,
-                    dataSource = source,
-                    baseParams = p,
-                    minScoreThreshold = minScoreThreshold,
-                    atrMultiplier = atrMultiplier,
-                    targetRr = targetRr,
-                    directionFilter = directionFilter,
-                    initialEquity = p.accountBalance,
-                    riskPerTradePercent = p.riskPerTradePercent
-                )
+                val spec = QuantScannerEngine.instrumentSpecFor(symbol)
+                val report = withContext(Dispatchers.Default) {
+                    QuantScannerEngine.runDetailedBacktest(
+                        symbol = symbol,
+                        timeframe = timeframe,
+                        ltfCandles = ltfRes.candles,
+                        htfCandles = htfRes.candles,
+                        dataSource = ltfRes.source,
+                        baseParams = p,
+                        minScoreThreshold = minScoreThreshold,
+                        atrMultiplier = atrMultiplier,
+                        targetRr = targetRr,
+                        directionFilter = directionFilter,
+                        initialEquity = p.accountBalance,
+                        riskPerTradePercent = p.riskPerTradePercent,
+                        roundTripCostBps = spec.defaultCostBps
+                    )
+                }
 
                 if (report == null) {
                     _backtestLabState.value = BacktestLabState.Error("امکان اجرای بک‌تست روی تعداد کندل‌های فعلی وجود ندارد.")
                 } else {
                     _backtestLabState.value = BacktestLabState.Success(report)
                 }
-            } catch (e: Exception) {
-                _backtestLabState.value = BacktestLabState.Error("خطا در اجرای بک‌تست: ${e.message ?: "نامشخص"}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("QuantBacktest", "Interactive backtest error", t)
+                _backtestLabState.value = BacktestLabState.Error("خطا در اجرای بک‌تست: ${t.message ?: "نامشخص"}")
             }
         }
     }
@@ -985,13 +1205,17 @@ class MarketDataViewModel : ViewModel() {
                     _price.value = String.format(Locale.US, "%,.0f تومان", marketItem.priceToman)
                     _tomanPrice.value = _price.value
                 } else {
-                    val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                    _price.value = formatter.format(marketItem.priceUsdt)
-                    _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", marketItem.priceToman)
+                    _price.value = formatAssetPrice(marketItem.priceUsdt, isToman = false)
+                    _tomanPrice.value = if (marketItem.priceToman > 0.0) {
+                        String.format(Locale.US, "%,.0f تومان", marketItem.priceToman)
+                    } else "--"
                 }
                 val sign = if (marketItem.dayChange >= 0) "+" else ""
                 _change.value = "$sign${String.format(Locale.US, "%.2f", marketItem.dayChange)}%"
-                updateAdvisorSetupFromChecklist()
+            } else {
+                _price.value = "--"
+                _tomanPrice.value = "--"
+                _change.value = "--"
             }
             fetchRealTimeData()
             fetchNobitexData()
@@ -1015,13 +1239,15 @@ class MarketDataViewModel : ViewModel() {
     }
 
     fun addWatchlistSymbol(rawSymbol: String): Boolean {
-        val cleaned = rawSymbol
-            .replace("USDT", "", ignoreCase = true)
-            .replace("/IRT", "", ignoreCase = true)
-            .replace("/", "")
-            .trim()
-            .uppercase()
-        val normalized = if (rawSymbol.contains("IRT", ignoreCase = true) || cleaned == "USDT") "USDT/IRT" else cleaned
+        val upper = rawSymbol.trim().uppercase()
+        val normalized = when {
+            ohlcvRepo.isGoldSymbol(upper) -> "XAU/USD"
+            upper.contains("IRT") || upper == "USDT" -> "USDT/IRT"
+            else -> upper.replace("USDT", "", ignoreCase = true)
+                .replace("/IRT", "", ignoreCase = true)
+                .replace("/", "")
+                .trim()
+        }
         if (normalized.isEmpty()) return false
 
         val currentList = _watchlistSymbols.value
@@ -1053,92 +1279,30 @@ class MarketDataViewModel : ViewModel() {
     private fun fetchSingleGlobalMarketIntoWatchlist(symbol: String) {
         if (symbol == "USDT/IRT") return
         viewModelScope.launch(Dispatchers.IO) {
-            val usdtToman = _nobitexMarkets.value.find { it.symbol == "USDT/IRT" }?.priceToman
-                ?: _nobitexOrderBook.value?.lastTradePrice
-                ?: 268755.0
+            val usdtToman = currentUsdtTomanRate()
             val (faName, enName) = catalogMetadata(symbol)
-            val ticker = fetchGlobalSpotTicker(symbol)
-            if (ticker != null) {
-                val (lastUsdt, change24h, vol) = ticker
-                val toman = lastUsdt * usdtToman
+            val activeSource = _selectedExchangeSource.value
+            val ticker = ohlcvRepo.fetchSpotTickerForSource(symbol, activeSource)
+            if (ticker != null && ticker.lastUsdt > 0.0) {
+                val toman = if (usdtToman > 0.0) ticker.lastUsdt * usdtToman else 0.0
                 val item = NobitexMarketItem(
                     symbol = symbol,
                     nameFa = faName,
                     nameEn = enName,
-                    priceUsdt = lastUsdt,
+                    priceUsdt = ticker.lastUsdt,
                     priceToman = toman,
-                    dayChange = change24h,
-                    dayHighToman = toman * 1.018,
-                    dayLowToman = toman * 0.982,
-                    volume24h = vol
+                    dayChange = ticker.change24hPct,
+                    dayHighToman = if (usdtToman > 0.0) ticker.high24h * usdtToman else 0.0,
+                    dayLowToman = if (usdtToman > 0.0) ticker.low24h * usdtToman else 0.0,
+                    volume24h = ticker.volume24h
                 )
                 val existing = _nobitexMarkets.value.filter { it.symbol != symbol }
                 _nobitexMarkets.value = existing + item
                 runSmartScanner()
+            } else if (ticker?.errorMessage != null) {
+                _symbolFeedErrors.value = _symbolFeedErrors.value + (symbol to ticker.errorMessage)
             }
         }
-    }
-
-    private fun fetchGlobalSpotTicker(symbol: String): Triple<Double, Double, Double>? {
-        val clean = symbol.replace("/", "").replace("-", "").uppercase()
-        // 1. Bybit V5 Ticker (accessible globally)
-        try {
-            val req = Request.Builder()
-                .url("https://api.bybit.com/v5/market/tickers?category=spot&symbol=${clean}USDT")
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
-                .build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val body = resp.body?.string() ?: ""
-                val list = JSONObject(body).optJSONObject("result")?.optJSONArray("list")
-                if (list != null && list.length() > 0) {
-                    val obj = list.getJSONObject(0)
-                    val p = obj.optString("lastPrice").toDoubleOrNull() ?: 0.0
-                    val ch = (obj.optString("price24hPcnt").toDoubleOrNull() ?: 0.0) * 100.0
-                    val vol = obj.optString("volume24h").toDoubleOrNull() ?: 1000.0
-                    if (p > 0.0) return Triple(p, ch, vol)
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 2. OKX V5 Ticker
-        try {
-            val req = Request.Builder()
-                .url("https://www.okx.com/api/v5/market/ticker?instId=${clean}-USDT")
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
-                .build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val body = resp.body?.string() ?: ""
-                val data = JSONObject(body).optJSONArray("data")
-                if (data != null && data.length() > 0) {
-                    val obj = data.getJSONObject(0)
-                    val last = obj.optString("last").toDoubleOrNull() ?: 0.0
-                    val open24h = obj.optString("open24h").toDoubleOrNull() ?: last
-                    val ch = if (open24h > 0.0) ((last - open24h) / open24h) * 100.0 else 0.0
-                    val vol = obj.optString("vol24h").toDoubleOrNull() ?: 1000.0
-                    if (last > 0.0) return Triple(last, ch, vol)
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 3. Binance Ticker
-        try {
-            val req = Request.Builder()
-                .url("https://api.binance.com/api/v3/ticker/24hr?symbol=${clean}USDT")
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
-                .build()
-            val resp = client.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val obj = JSONObject(resp.body?.string() ?: "{}")
-                val p = obj.optString("lastPrice").toDoubleOrNull() ?: 0.0
-                val ch = obj.optString("priceChangePercent").toDoubleOrNull() ?: 0.0
-                val vol = obj.optString("volume").toDoubleOrNull() ?: 1000.0
-                if (p > 0.0) return Triple(p, ch, vol)
-            }
-        } catch (_: Exception) {}
-
-        return null
     }
 
     fun setChartType(type: String) {
@@ -1174,41 +1338,30 @@ class MarketDataViewModel : ViewModel() {
     }
 
     private fun updateAdvisorSetupFromChecklist() {
-        val currentCandles = _candles.value
+        val tf = _chartTimeframe.value
+        val closedLtf = QuantScannerEngine.dropUnclosedTrailingCandle(_candles.value, tf)
+        val htfTf = QuantScannerEngine.htfFor(tf)
+        val closedHtf = QuantScannerEngine.dropUnclosedTrailingCandle(_htfCandles.value, htfTf)
         val currentParams = _params.value
-        val priceStr = _price.value
-        val isToman = _selectedAsset.value == "USDT/IRT" || priceStr.contains("تومان")
-        val fallbackClean = priceStr.replace("$", "").replace("تومان", "").replace(",", "").trim().toDoubleOrNull()
-            ?: if (isToman) 268755.0 else 81438.5
+        val isToman = _selectedAsset.value == "USDT/IRT" || _price.value.contains("تومان")
 
-        fun formatPrice(value: Double): String {
-            return if (isToman) {
-                String.format(Locale.US, "%,.0f تومان", value)
-            } else {
-                when {
-                    value < 0.01 -> String.format(Locale.US, "$%.6f", value)
-                    value < 1.0 -> String.format(Locale.US, "$%.4f", value)
-                    else -> String.format(Locale.US, "$%,.2f", value)
-                }
-            }
-        }
+        if (closedLtf.size >= 40) {
+            val closes = closedLtf.map { it.close }
+            val ema20 = QuantScannerEngine.emaSeries(closes, 20)
+            val ema50 = QuantScannerEngine.emaSeries(closes, min(50, closes.size))
+            val ema200 = QuantScannerEngine.emaSeries(closes, min(200, closes.size))
+            val rsi = QuantScannerEngine.wilderRsiSeries(closes, 14)
+            val atr = QuantScannerEngine.wilderAtrSeries(closedLtf, 14)
+            val adx = QuantScannerEngine.wilderAdxSeries(closedLtf, 14)
+            val volRatio = QuantScannerEngine.volumeRatioSeries(closedLtf, 20)
+            val swings = QuantScannerEngine.findConfirmedSwings(closedLtf, 3, 3)
 
-        if (currentCandles.size >= 40) {
-            val sorted = currentCandles.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-            val closes = sorted.map { it.close.toDouble() }
-            val ema20 = com.example.quant.QuantScannerEngine.emaSeries(closes, 20)
-            val ema50 = com.example.quant.QuantScannerEngine.emaSeries(closes, minOf(50, closes.size))
-            val ema200 = com.example.quant.QuantScannerEngine.emaSeries(closes, minOf(200, closes.size))
-            val rsi = com.example.quant.QuantScannerEngine.wilderRsiSeries(closes, 14)
-            val atr = com.example.quant.QuantScannerEngine.wilderAtrSeries(sorted, 14)
-            val adx = com.example.quant.QuantScannerEngine.wilderAdxSeries(sorted, 14)
-            val volRatio = com.example.quant.QuantScannerEngine.volumeRatioSeries(sorted, 20)
-            val swings = com.example.quant.QuantScannerEngine.findConfirmedSwings(sorted, 3, 3)
-            val htfCtx = com.example.quant.QuantScannerEngine.evaluateHtfContext(sorted, _chartTimeframe.value)
+            val htfSource = if (closedHtf.size >= 25) closedHtf else closedLtf
+            val htfCtx = QuantScannerEngine.evaluateHtfContext(htfSource, htfTf)
 
-            val eval = com.example.quant.QuantScannerEngine.evaluateBarConfluence(
-                candles = sorted,
-                index = sorted.lastIndex,
+            val eval = QuantScannerEngine.evaluateBarConfluence(
+                candles = closedLtf,
+                index = closedLtf.lastIndex,
                 htfContext = htfCtx,
                 ema20 = ema20,
                 ema50 = ema50,
@@ -1222,49 +1375,49 @@ class MarketDataViewModel : ViewModel() {
             )
 
             val grade = when {
+                eval.direction == "NO_TRADE" -> "NO_TRADE"
                 eval.score >= 76 -> "A+ GRADE"
                 eval.score >= 56 -> "B GRADE"
                 else -> "FILTERED"
             }
             val recommendation = when {
-                eval.score >= 76 -> "تایید کوانتوم چندعامل (${eval.direction}) با ATR=${String.format(Locale.US, "%.2f%%", eval.atrPct)} و RSI=${String.format(Locale.US, "%.1f", eval.rsi)}"
-                eval.score >= 56 -> "تایید مشروط (${eval.direction})؛ ورود پله‌ای یا کاهش حجم ریسک توصیه می‌شود"
-                else -> "فیلتر شد؛ همگرایی کندلی کافی برای ورود کم‌ریسک وجود ندارد"
+                eval.direction == "NO_TRADE" ->
+                    "بدون موقعیت معاملاتی (NO_TRADE) — عدم همگرایی کافی در ساختار فعلی (${htfCtx.timeframe.uppercase()} Bias: ${htfCtx.bias})"
+                eval.score >= 76 ->
+                    "ستاپ کوانتومی ${eval.playbook.name} (${eval.direction}) • ${eval.suggestedOrderType} با ATR=${String.format(Locale.US, "%.2f%%", eval.atrPct)}"
+                eval.score >= 56 ->
+                    "ستاپ مشروط ${eval.playbook.name} (${eval.direction}) • مدیریت حجم محافظه‌کارانه توصیه می‌شود"
+                else ->
+                    "فیلتر شد — ریسک به ریوارد یا همگرایی تاییدی کافی نیست"
             }
-            val entry = sorted.last().close.toDouble()
-            val invalidation = if (eval.direction == "LONG") eval.stopLossPrice * 0.997 else eval.stopLossPrice * 1.003
 
             _advisorSetup.value = AdvisorSetup(
                 type = eval.direction,
-                entryPrice = formatPrice(entry),
-                stopLoss = formatPrice(eval.stopLossPrice),
-                tp1 = formatPrice(eval.tp1Price),
-                tp2 = formatPrice(eval.tp2Price),
-                tp3 = formatPrice(eval.tp3Price),
-                invalidationPrice = formatPrice(invalidation),
+                entryPrice = formatAssetPrice(eval.suggestedEntryPrice, isToman),
+                stopLoss = formatAssetPrice(eval.stopLossPrice, isToman),
+                tp1 = formatAssetPrice(eval.tp1Price, isToman),
+                tp2 = formatAssetPrice(eval.tp2Price, isToman),
+                tp3 = formatAssetPrice(eval.tp3Price, isToman),
+                invalidationPrice = formatAssetPrice(eval.invalidationPrice, isToman),
                 riskReward = "1:${String.format(Locale.US, "%.1f", eval.riskRewardRatio)}",
                 confluenceScore = eval.score,
                 grade = grade,
-                recommendation = recommendation
+                recommendation = recommendation,
+                entryPriceValue = eval.suggestedEntryPrice,
+                stopLossValue = eval.stopLossPrice,
+                tp1Value = eval.tp1Price,
+                tp2Value = eval.tp2Price,
+                tp3Value = eval.tp3Price,
+                invalidationValue = eval.invalidationPrice,
+                playbook = eval.playbook.name,
+                suggestedOrderType = eval.suggestedOrderType,
+                htfBias = "${htfCtx.timeframe.uppercase()} ${htfCtx.bias}"
             )
             return
         }
 
-        // Honest pre-candle state until OHLCV finishes loading
-        val totalScore = _checklist.value.filter { it.isPassed }.sumOf { it.weight }
-        _advisorSetup.value = AdvisorSetup(
-            type = "LONG",
-            entryPrice = formatPrice(fallbackClean),
-            stopLoss = if (isToman) "در حال محاسبه ATR..." else "Calculating ATR...",
-            tp1 = "--",
-            tp2 = "--",
-            tp3 = "--",
-            invalidationPrice = "--",
-            riskReward = "--",
-            confluenceScore = totalScore,
-            grade = "LOADING",
-            recommendation = "در حال دریافت کندل‌های OHLCV برای محاسبه دقیق ATR و ساختار..."
-        )
+        // No synthetic prices if OHLCV candles haven't arrived yet
+        _advisorSetup.value = null
     }
 
     fun setAccountRisk(risk: Float) {
@@ -1295,6 +1448,7 @@ class MarketDataViewModel : ViewModel() {
             "vol" -> current.copy(enableVolumeFilter = !current.enableVolumeFilter)
             else -> current
         }
+        updateAdvisorSetupFromChecklist()
     }
 
     fun executeTrade(
@@ -1306,404 +1460,254 @@ class MarketDataViewModel : ViewModel() {
         customSl: String? = null,
         customTp: String? = null,
         customRiskReward: String? = null,
-        lotSize: Double = 0.10,
-        platform: String = "MetaTrader 5"
+        lotSize: Double = -1.0,
+        platform: String = "Simulation Paper"
     ): TradeRecord {
+        val nowMs = System.currentTimeMillis()
         val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
         val isToman = symbol.contains("IRT") || entryPrice.contains("تومان")
-        val cleanPrice = entryPrice.replace("$", "").replace("تومان", "").replace("ت", "").replace(",", "").trim().toDoubleOrNull()
-            ?: 0.0
-        val riskAmount = balance * (riskPercent / 100.0)
-        val parsedCustomSl = customSl?.replace("$", "")?.replace("تومان", "")?.replace("ت", "")?.replace(",", "")?.trim()?.toDoubleOrNull()
+        val cleanPrice = parseNumericPrice(entryPrice) ?: 0.0
+        val spec = QuantScannerEngine.instrumentSpecFor(symbol)
+        val isGold = spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD
+        val effectiveRiskPct = if (isGold) min(riskPercent, spec.beginnerMaxRiskPct) else riskPercent
+        val riskAmount = balance * (effectiveRiskPct / 100.0)
+        val parsedCustomSl = parseNumericPrice(customSl)
+        val parsedCustomTp = parseNumericPrice(customTp)
 
         val stopPrice = parsedCustomSl ?: run {
-            val atrVal = if (_candles.value.size >= 16) {
-                com.example.quant.QuantScannerEngine.wilderAtrSeries(_candles.value, 14).lastOrNull()
-                    ?: (cleanPrice * 0.015)
+            val closed = QuantScannerEngine.dropUnclosedTrailingCandle(_candles.value, _chartTimeframe.value)
+            val atrVal = if (closed.size >= 16) {
+                QuantScannerEngine.wilderAtrSeries(closed, 14).lastOrNull() ?: (cleanPrice * 0.015)
             } else {
                 cleanPrice * 0.015
             }
             val dist = atrVal * _params.value.atrMultiplier
-            if (direction.equals("SHORT", ignoreCase = true)) cleanPrice + dist else (cleanPrice - dist).coerceAtLeast(cleanPrice * 0.01)
+            if (direction.equals("SHORT", ignoreCase = true)) cleanPrice + dist
+            else (cleanPrice - dist).coerceAtLeast(cleanPrice * 0.01)
         }
-        val riskPerUnit = kotlin.math.abs(cleanPrice - stopPrice)
-        val targetPrice = if (direction.equals("SHORT", ignoreCase = true)) cleanPrice - riskPerUnit * 2.0 else cleanPrice + riskPerUnit * 2.0
-        val stopDistPct = if (cleanPrice > 0.0 && riskPerUnit > 0.0) (riskPerUnit / cleanPrice).coerceAtLeast(0.002) else 0.015
-        val positionSizeDouble = if (cleanPrice > 0) riskAmount / stopDistPct else 0.0
 
-        fun fmt(v: Double): String = if (isToman) String.format(Locale.US, "%,.0f تومان", v) else String.format(Locale.US, "$%,.2f", v)
+        val riskPerUnit = abs(cleanPrice - stopPrice)
+        val targetPriceVal = parsedCustomTp ?: if (direction.equals("SHORT", ignoreCase = true)) {
+            cleanPrice - riskPerUnit * 2.0
+        } else {
+            cleanPrice + riskPerUnit * 2.0
+        }
+
+        val resolvedLot = if (lotSize > 0.0) {
+            lotSize
+        } else {
+            QuantScannerEngine.calculateMtLotSize(riskAmount, cleanPrice, stopPrice, spec).clampedLots
+        }
+
+        val positionUnits = when {
+            isToman && riskPerUnit > 0.0 -> {
+                val riskToman = riskAmount * cleanPrice
+                riskToman / riskPerUnit
+            }
+            riskPerUnit > 0.0 -> riskAmount / riskPerUnit
+            else -> resolvedLot * spec.contractSize
+        }
+
+        val formattedPositionSize = when {
+            isToman -> {
+                val notionalToman = positionUnits * cleanPrice
+                "${String.format(Locale.US, "%,.1f", positionUnits)} USDT (${String.format(Locale.US, "%,.0f تومان", notionalToman)})"
+            }
+            isGold -> {
+                String.format(Locale.US, "%.2f Lot (%.1f oz) • %s", resolvedLot, resolvedLot * spec.contractSize, platform)
+            }
+            else -> {
+                String.format(Locale.US, "%.2f Lot (%s)", resolvedLot, platform)
+            }
+        }
 
         val newRecord = TradeRecord(
-            id = "SIM-${(System.currentTimeMillis() % 100000)}",
+            id = "SIM-${(nowMs % 100000)}",
             symbol = if (symbol.contains("/")) symbol else "$symbol/USD",
             direction = direction,
             entryPrice = entryPrice,
-            targetPrice = customTp ?: fmt(targetPrice),
-            stopLoss = customSl ?: fmt(stopPrice),
+            targetPrice = customTp ?: formatAssetPrice(targetPriceVal, isToman),
+            stopLoss = customSl ?: formatAssetPrice(stopPrice, isToman),
             riskAmount = riskAmount,
-            positionSize = if (isToman) fmt(positionSizeDouble) else String.format(Locale.US, "%.2f Lot (%s)", lotSize, platform),
+            positionSize = formattedPositionSize,
             pnl = 0.0,
-            status = "OPEN (شبیه‌سازی)",
-            timestamp = "Today, ${timeFormat.format(Date())}",
-            riskReward = customRiskReward ?: "1:2.0"
+            status = TradeStatus.OPEN,
+            timestamp = "Today, ${timeFormat.format(Date(nowMs))}",
+            riskReward = customRiskReward ?: "1:2.0",
+            entryPriceValue = cleanPrice,
+            targetPriceValue = targetPriceVal,
+            stopLossValue = stopPrice,
+            exitPriceValue = null,
+            positionUnits = positionUnits,
+            lotSize = resolvedLot,
+            isTomanMarket = isToman,
+            platform = platform,
+            timestampMs = nowMs
         )
 
         _trades.value = listOf(newRecord) + _trades.value
+        journalRepo?.let { repo ->
+            viewModelScope.launch(Dispatchers.IO) {
+                repo.upsert(newRecord)
+            }
+        }
         return newRecord
     }
 
-    fun closeTrade(id: String, asWin: Boolean) {
-        _trades.value = _trades.value.map { trade ->
-            if (trade.id == id && trade.status == "OPEN") {
-                val pnlVal = if (asWin) trade.riskAmount * 2.5 else -trade.riskAmount
+    fun closeTrade(id: String, asWin: Boolean, actualExitPrice: Double? = null) {
+        val currentList = _trades.value
+        var updatedTrade: TradeRecord? = null
+        _trades.value = currentList.map { trade ->
+            if (trade.id == id && trade.status == TradeStatus.OPEN) {
+                val exitVal = actualExitPrice ?: if (asWin) trade.targetPriceValue else trade.stopLossValue
+                val computedPnl = computeTradePnlUsd(trade, exitVal, asWin)
+                val finalStatus = when {
+                    computedPnl > 0.01 -> TradeStatus.WIN
+                    computedPnl < -0.01 -> TradeStatus.LOSS
+                    else -> TradeStatus.BREAKEVEN
+                }
                 trade.copy(
-                    status = if (asWin) "WIN" else "LOSS",
-                    pnl = pnlVal
-                )
-            } else trade
+                    status = finalStatus,
+                    pnl = computedPnl,
+                    exitPriceValue = if (exitVal > 0.0) exitVal else null
+                ).also { updatedTrade = it }
+            } else {
+                trade
+            }
+        }
+        updatedTrade?.let { updated ->
+            journalRepo?.let { repo ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    repo.upsert(updated)
+                }
+            }
+        }
+    }
+
+    private fun computeTradePnlUsd(trade: TradeRecord, exitPrice: Double, fallbackWin: Boolean): Double {
+        if (trade.entryPriceValue > 0.0 && trade.stopLossValue > 0.0 && exitPrice > 0.0) {
+            val stopDist = abs(trade.entryPriceValue - trade.stopLossValue)
+            if (stopDist > 0.0) {
+                val isShort = trade.direction.equals("SHORT", ignoreCase = true)
+                val priceDelta = if (isShort) (trade.entryPriceValue - exitPrice) else (exitPrice - trade.entryPriceValue)
+                val rMultiple = priceDelta / stopDist
+                return trade.riskAmount * rMultiple
+            }
+        }
+        val rrNum = trade.riskReward.substringAfter(":").toDoubleOrNull() ?: 2.0
+        return if (fallbackWin) trade.riskAmount * rrNum else -trade.riskAmount
+    }
+
+    private fun evaluateOpenTradesAgainstLivePrices(
+        usdtPrices: Map<String, Double>,
+        usdtToman: Double
+    ) {
+        val openList = _trades.value.filter { it.status == TradeStatus.OPEN }
+        if (openList.isEmpty()) return
+
+        for (trade in openList) {
+            if (trade.entryPriceValue <= 0.0 || trade.stopLossValue <= 0.0 || trade.targetPriceValue <= 0.0) continue
+            val cleanBase = trade.symbol.substringBefore("/").uppercase()
+            val livePrice = if (trade.isTomanMarket || cleanBase == "USDT") {
+                usdtToman
+            } else {
+                usdtPrices[trade.symbol]
+                    ?: usdtPrices[trade.symbol.uppercase()]
+                    ?: usdtPrices[cleanBase]
+                    ?: 0.0
+            }
+            if (livePrice <= 0.0) continue
+
+            val isShort = trade.direction.equals("SHORT", ignoreCase = true)
+            val hitStop = if (isShort) livePrice >= trade.stopLossValue else livePrice <= trade.stopLossValue
+            val hitTarget = if (isShort) livePrice <= trade.targetPriceValue else livePrice >= trade.targetPriceValue
+
+            if (hitStop) {
+                closeTrade(trade.id, asWin = false, actualExitPrice = trade.stopLossValue)
+            } else if (hitTarget) {
+                closeTrade(trade.id, asWin = true, actualExitPrice = trade.targetPriceValue)
+            }
         }
     }
 
     fun clearHistory() {
         _trades.value = emptyList()
+        journalRepo?.let { repo ->
+            viewModelScope.launch(Dispatchers.IO) {
+                repo.clearAll()
+            }
+        }
     }
 
     /**
-     * Fetches real live OHLC Candlesticks (up to 500 historical bars, strictly sorted ascending).
-     * Prioritizes Nobitex UDF for USDT/IRT and falls back across OKX, Bybit, KuCoin, and Binance for crypto pairs.
+     * Unified OHLCV candlestick loader strictly honoring selectedExchangeSource.
+     * Never falls back to synthetic/mock candles or silently crosses exchanges when pinned.
      */
     fun fetchCandles(asset: String, interval: String = "4h") {
-        viewModelScope.launch(Dispatchers.IO) {
+        candlesJob?.cancel()
+        candlesJob = viewModelScope.launch(Dispatchers.IO) {
             _isLoadingCandles.value = true
+            val htfTf = QuantScannerEngine.htfFor(interval)
+            val usdtRef = currentUsdtTomanRate()
+            val activeSource = _selectedExchangeSource.value
 
-            val nobitexResolution = when (interval.lowercase()) {
-                "1m" -> "1"
-                "3m" -> "3"
-                "5m" -> "5"
-                "15m" -> "15"
-                "1h" -> "60"
-                "4h" -> "240"
-                "1d" -> "D"
-                else -> "240"
-            }
-            val stepSec = when (interval.lowercase()) {
-                "1m" -> 60L
-                "3m" -> 180L
-                "5m" -> 300L
-                "15m" -> 900L
-                "1h" -> 3600L
-                "4h" -> 14400L
-                "1d" -> 86400L
-                else -> 14400L
-            }
-            val targetBars = 500L
-            val toSec = System.currentTimeMillis() / 1000
-            val fromSec = toSec - (targetBars * stepSec)
-
-            val querySymbol = if (asset == "USDT/IRT") "USDTIRT" else "${asset}USDT"
-            var partialNobitexCandles: List<Candle> = emptyList()
-
-            // 1. PRIMARY PRIORITY: NOBITEX UDF HISTORY VIA RETROFIT
-            val (udfResp, connState) = nobitexRepo.getUdfHistory(
-                symbol = querySymbol,
-                resolution = nobitexResolution,
-                toSec = toSec,
-                fromSec = fromSec,
-                countback = 500
-            )
-            _nobitexConnectionState.value = connState
-
-            if (udfResp != null && udfResp.status == "ok" && !udfResp.timestamps.isNullOrEmpty()) {
-                val tList = udfResp.timestamps
-                val oList = udfResp.opens ?: emptyList()
-                val hList = udfResp.highs ?: emptyList()
-                val lList = udfResp.lows ?: emptyList()
-                val cList = udfResp.closes ?: emptyList()
-                val vList = udfResp.volumes ?: emptyList()
-
-                val parsed = mutableListOf<Candle>()
-                for (i in tList.indices) {
-                    val ts = tList[i] * 1000L
-                    var o = oList.getOrNull(i)?.toFloat() ?: 0f
-                    var h = hList.getOrNull(i)?.toFloat() ?: o
-                    var l = lList.getOrNull(i)?.toFloat() ?: o
-                    var c = cList.getOrNull(i)?.toFloat() ?: o
-                    val v = vList.getOrNull(i)?.toFloat() ?: 100f
-
-                    // If asset is USDT/IRT and prices are in Rials (>500,000), convert to Tomans: Rials / 10
-                    if (asset == "USDT/IRT") {
-                        if (o > 500000f) o /= 10f
-                        if (h > 500000f) h /= 10f
-                        if (l > 500000f) l /= 10f
-                        if (c > 500000f) c /= 10f
+            try {
+                val (ltfRes, htfRes) = coroutineScope {
+                    val ltfJob = async {
+                        ohlcvRepo.fetchOhlcvCandles(asset, interval, 500, usdtRef, activeSource)
                     }
-
-                    if (o > 0f && h > 0f) {
-                        parsed.add(Candle(ts, o, h, l, c, v))
+                    val htfJob = async {
+                        ohlcvRepo.fetchOhlcvCandles(asset, htfTf, 260, usdtRef, activeSource)
                     }
-                }
-                val sortedParsed = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                if (sortedParsed.isNotEmpty()) {
-                    if (asset == "USDT/IRT" || sortedParsed.size >= 80) {
-                        _candles.value = sortedParsed
-                        _isLoadingCandles.value = false
-                        updateAdvisorSetupFromChecklist()
-                        return@launch
-                    } else {
-                        partialNobitexCandles = sortedParsed
-                    }
-                }
-            }
-
-            if (asset != "USDT/IRT") {
-                // 2. GLOBAL SOURCE A: BYBIT SPOT KLINES (Up to 500 bars, globally accessible)
-                try {
-                    val bybitInterval = when (interval.lowercase()) {
-                        "1m" -> "1"
-                        "3m" -> "3"
-                        "5m" -> "5"
-                        "15m" -> "15"
-                        "1h" -> "60"
-                        "4h" -> "240"
-                        "1d" -> "D"
-                        else -> "240"
-                    }
-                    val url = "https://api.bybit.com/v5/market/kline?category=spot&symbol=${asset}USDT&interval=$bybitInterval&limit=500"
-                    val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                    val response = client.newCall(request).execute()
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val root = JSONObject(body)
-                        val listArr = root.optJSONObject("result")?.optJSONArray("list")
-                        if (listArr != null && listArr.length() > 0) {
-                            val parsed = mutableListOf<Candle>()
-                            for (i in 0 until listArr.length()) {
-                                val row = listArr.getJSONArray(i)
-                                val ts = row.optString(0).toLongOrNull() ?: 0L
-                                val o = row.optString(1).toFloatOrNull() ?: 0f
-                                val h = row.optString(2).toFloatOrNull() ?: 0f
-                                val l = row.optString(3).toFloatOrNull() ?: 0f
-                                val c = row.optString(4).toFloatOrNull() ?: 0f
-                                val v = row.optString(5).toFloatOrNull() ?: 0f
-                                if (ts > 0L && o > 0f && h > 0f) {
-                                    parsed.add(Candle(ts, o, h, l, c, v))
-                                }
-                            }
-                            val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                            if (sorted.isNotEmpty()) {
-                                _candles.value = sorted
-                                _isLoadingCandles.value = false
-                                updateAdvisorSetupFromChecklist()
-                                return@launch
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("MarketData", "Bybit candles fallback error: ${e.message}")
+                    ltfJob.await() to htfJob.await()
                 }
 
-                // 3. GLOBAL SOURCE B: OKX CANDLES (Up to 300 bars, globally accessible)
-                try {
-                    val okxBar = when (interval.lowercase()) {
-                        "1m" -> "1m"
-                        "3m" -> "3m"
-                        "5m" -> "5m"
-                        "15m" -> "15m"
-                        "1h" -> "1H"
-                        "4h" -> "4H"
-                        "1d" -> "1Dutc"
-                        else -> "4H"
-                    }
-                    val url = "https://www.okx.com/api/v5/market/candles?instId=${asset}-USDT&bar=$okxBar&limit=300"
-                    val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                    val response = client.newCall(request).execute()
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val root = JSONObject(body)
-                        val dataArr = root.optJSONArray("data")
-                        if (dataArr != null && dataArr.length() > 0) {
-                            val parsed = mutableListOf<Candle>()
-                            for (i in 0 until dataArr.length()) {
-                                val row = dataArr.getJSONArray(i)
-                                val ts = row.optString(0).toLongOrNull() ?: 0L
-                                val o = row.optString(1).toFloatOrNull() ?: 0f
-                                val h = row.optString(2).toFloatOrNull() ?: 0f
-                                val l = row.optString(3).toFloatOrNull() ?: 0f
-                                val c = row.optString(4).toFloatOrNull() ?: 0f
-                                val v = row.optString(5).toFloatOrNull() ?: 0f
-                                if (ts > 0L && o > 0f && h > 0f) {
-                                    parsed.add(Candle(ts, o, h, l, c, v))
-                                }
-                            }
-                            val sorted = parsed.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                            if (sorted.isNotEmpty()) {
-                                _candles.value = sorted
-                                _isLoadingCandles.value = false
-                                updateAdvisorSetupFromChecklist()
-                                return@launch
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("MarketData", "OKX candles fallback error: ${e.message}")
+                _missingTwelveDataKey.value =
+                    (activeSource == ExchangeSource.TWELVE_DATA && ltfRes.isMissingApiKey)
+
+                _candles.value = ltfRes.candles
+                _htfCandles.value = htfRes.candles
+                if (!ltfRes.isOffline && ltfRes.candles.isNotEmpty()) {
+                    _symbolFeedErrors.value = _symbolFeedErrors.value - asset
+                    val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ltfRes.fetchedAtMs))
+                    _dataFreshness.value = DataFreshnessState(
+                        status = FreshnessStatus.LIVE,
+                        lastUpdatedMs = ltfRes.fetchedAtMs,
+                        lastUpdatedLabel = timeLabel,
+                        source = ltfRes.source
+                    )
+                } else if (ltfRes.candles.isEmpty()) {
+                    val err = ltfRes.errorMessage ?: "داده کندلی از ${activeSource.labelFa} در دسترس نیست."
+                    _symbolFeedErrors.value = _symbolFeedErrors.value + (asset to err)
+                    _dataFreshness.value = _dataFreshness.value.copy(
+                        status = if (_dataFreshness.value.lastUpdatedMs > 0L) FreshnessStatus.STALE else FreshnessStatus.OFFLINE,
+                        source = activeSource.labelFa,
+                        errorDetail = err
+                    )
                 }
-
-                // 4. GLOBAL SOURCE C: KUCOIN API (Up to 500 bars, sorted ascending)
-                try {
-                    val kcType = when (interval.lowercase()) {
-                        "1m" -> "1min"
-                        "3m" -> "3min"
-                        "5m" -> "5min"
-                        "15m" -> "15min"
-                        "1h" -> "1hour"
-                        "4h" -> "4hour"
-                        "1d" -> "1day"
-                        else -> "1hour"
-                    }
-                    val url = "https://api.kucoin.com/api/v1/market/candles?symbol=${asset}-USDT&type=$kcType&startAt=$fromSec&endAt=$toSec"
-                    val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                    val response = client.newCall(request).execute()
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val root = JSONObject(body)
-                        val dataArray = root.optJSONArray("data")
-                        if (dataArray != null && dataArray.length() > 0) {
-                            val parsedCandles = mutableListOf<Candle>()
-                            for (i in 0 until dataArray.length()) {
-                                val item = dataArray.getJSONArray(i)
-                                val timeSec = item.optLong(0)
-                                val open = item.optString(1).toFloatOrNull() ?: 0f
-                                val close = item.optString(2).toFloatOrNull() ?: 0f
-                                val high = item.optString(3).toFloatOrNull() ?: 0f
-                                val low = item.optString(4).toFloatOrNull() ?: 0f
-                                val volume = item.optString(5).toFloatOrNull() ?: 0f
-                                if (timeSec > 0L && open > 0 && high > 0) {
-                                    parsedCandles.add(Candle(timeSec * 1000L, open, high, low, close, volume))
-                                }
-                            }
-                            val sorted = parsedCandles.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                            if (sorted.isNotEmpty()) {
-                                _candles.value = sorted
-                                _isLoadingCandles.value = false
-                                updateAdvisorSetupFromChecklist()
-                                return@launch
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("MarketData", "KuCoin fallback error: ${e.message}")
-                }
-
-                // 5. GLOBAL SOURCE D: BINANCE API (500 bars, in case user has proxy or global access)
-                try {
-                    val binanceInterval = when (interval.lowercase()) {
-                        "1m" -> "1m"
-                        "3m" -> "3m"
-                        "5m" -> "5m"
-                        "15m" -> "15m"
-                        "1h" -> "1h"
-                        "4h" -> "4h"
-                        "1d" -> "1d"
-                        else -> "4h"
-                    }
-                    val url = "https://api.binance.com/api/v3/klines?symbol=${asset}USDT&interval=$binanceInterval&limit=500"
-                    val request = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", "Mozilla/5.0")
-                        .build()
-                    val response = client.newCall(request).execute()
-
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val jsonArray = JSONArray(body)
-                        val parsedCandles = mutableListOf<Candle>()
-
-                        for (i in 0 until jsonArray.length()) {
-                            val kline = jsonArray.getJSONArray(i)
-                            val openTime = kline.optLong(0)
-                            val open = kline.optString(1).toFloatOrNull() ?: 0f
-                            val high = kline.optString(2).toFloatOrNull() ?: 0f
-                            val low = kline.optString(3).toFloatOrNull() ?: 0f
-                            val close = kline.optString(4).toFloatOrNull() ?: 0f
-                            val volume = kline.optString(5).toFloatOrNull() ?: 0f
-
-                            if (open > 0 && high > 0) {
-                                parsedCandles.add(Candle(openTime, open, high, low, close, volume))
-                            }
-                        }
-
-                        val sorted = parsedCandles.sortedBy { it.timestamp }.distinctBy { it.timestamp }
-                        if (sorted.isNotEmpty()) {
-                            _candles.value = sorted
-                            _isLoadingCandles.value = false
-                            updateAdvisorSetupFromChecklist()
-                            return@launch
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("MarketData", "Binance fallback error (blocked): ${e.message}")
-                }
-
-                if (partialNobitexCandles.isNotEmpty()) {
-                    _candles.value = partialNobitexCandles
-                    _isLoadingCandles.value = false
-                    updateAdvisorSetupFromChecklist()
-                    return@launch
-                }
-            } else {
-                // For USDT/IRT: if Nobitex UDF is unreachable from this IP, derive candles anchored to the live Nobitex Toman rate
-                val currentMarket = _nobitexMarkets.value.find { it.symbol == "USDT/IRT" }
-                val tomanRate = currentMarket?.priceToman ?: _nobitexOrderBook.value?.lastTradePrice ?: 268755.0
-                val list = mutableListOf<Candle>()
-                val now = System.currentTimeMillis()
-                val stepMs = stepSec * 1000L
-                for (i in 120 downTo 0) {
-                    val t = now - (i * stepMs)
-                    val variance = ((i % 5) - 2) * (tomanRate * 0.001)
-                    val c = (tomanRate + variance).toFloat()
-                    val o = (c - (variance * 0.5)).toFloat()
-                    val h = maxOf(o, c) + (tomanRate * 0.0015).toFloat()
-                    val l = minOf(o, c) - (tomanRate * 0.0015).toFloat()
-                    list.add(Candle(t, o, h, l, c, 1000f))
-                }
-                _candles.value = list
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w("MarketData", "Candle load error: ${e.message}")
+                _candles.value = emptyList()
+            } finally {
                 _isLoadingCandles.value = false
                 updateAdvisorSetupFromChecklist()
-                return@launch
             }
-
-            // 6. If all fail, clear and stop loading
-            _candles.value = emptyList()
-            _isLoadingCandles.value = false
         }
     }
 
-    fun updateLiveTickingCandle(latestPrice: Float) {
+    fun updateLiveTickingCandle(latestPrice: Double) {
         val current = _candles.value
-        if (current.isEmpty()) return
-
-        if (_selectedAsset.value == "USDT/IRT" && latestPrice < 50000f) {
-            return
-        }
-        if (_selectedAsset.value == "BTC" && latestPrice < 10000f) {
-            return
-        }
+        if (current.isEmpty() || latestPrice <= 0.0) return
 
         val interval = _chartTimeframe.value
-        val stepSec = when (interval.lowercase()) {
-            "1m" -> 60L
-            "3m" -> 180L
-            "5m" -> 300L
-            "15m" -> 900L
-            "1h" -> 3600L
-            "4h" -> 14400L
-            "1d" -> 86400L
-            else -> 900L
-        }
-        val stepMs = stepSec * 1000L
-        val now = System.currentTimeMillis()
+        val stepMs = QuantScannerEngine.timeframeStepMs(interval)
         val last = current.last()
+        val ratio = latestPrice / last.close.coerceAtLeast(1e-9)
+        if (ratio > 5.0 || ratio < 0.2) return
 
+        val now = System.currentTimeMillis()
         if (now >= last.timestamp + stepMs) {
             val newCandleTimestamp = (now / stepMs) * stepMs
             val newCandle = Candle(
@@ -1712,326 +1716,357 @@ class MarketDataViewModel : ViewModel() {
                 high = latestPrice,
                 low = latestPrice,
                 close = latestPrice,
-                volume = 1f
+                volume = 0.0
             )
             _candles.value = current + newCandle
         } else {
-            val newHigh = maxOf(last.high, latestPrice)
-            val newLow = minOf(last.low, latestPrice)
             val updatedLast = last.copy(
                 close = latestPrice,
-                high = newHigh,
-                low = newLow,
-                volume = last.volume + 0.2f
+                high = max(last.high, latestPrice),
+                low = min(last.low, latestPrice)
             )
             _candles.value = current.dropLast(1) + updatedLast
         }
     }
 
+    suspend fun executeViaMetaApiOrder(
+        symbol: String,
+        direction: String,
+        volumeLots: Double,
+        entryPrice: Double,
+        stopLoss: Double,
+        takeProfit: Double,
+        isLimitOrder: Boolean,
+        comment: String
+    ): Result<MetaApiTradeResult> {
+        val cfg = _metaTraderBridgeConfig.value
+        val mtSymbol = formatMtBrokerSymbol(symbol, cfg.brokerSuffix)
+        val useAwsBridge = cfg.hasSelfHostedBridge &&
+            (cfg.executionMode != MetaTraderExecutionMode.METAAPI || !cfg.hasMetaApiCredentials)
+        return if (useAwsBridge) {
+            metaApiClient.placeSelfHostedOrder(
+                config = cfg,
+                brokerSymbol = mtSymbol,
+                direction = direction,
+                volumeLots = volumeLots,
+                entryPrice = entryPrice,
+                stopLoss = stopLoss,
+                takeProfit = takeProfit,
+                isLimitOrder = isLimitOrder,
+                timeframe = _chartTimeframe.value,
+                comment = comment
+            )
+        } else {
+            metaApiClient.placeTradeOrder(
+                config = cfg,
+                brokerSymbol = mtSymbol,
+                direction = direction,
+                volumeLots = volumeLots,
+                entryPrice = entryPrice,
+                stopLoss = stopLoss,
+                takeProfit = takeProfit,
+                isLimitOrder = isLimitOrder,
+                comment = comment
+            )
+        }
+    }
+
     /**
-     * Multi-Source resilient live market spot price fetching:
-     * 1. Nobitex Servers (apiv2.nobitex.ir / api.nobitex.ir) - PRIMARY PRIORITY #1
-     *    Directly queries all markets (btc-usdt, btc-rls, eth-usdt, eth-rls, sol-usdt, sol-rls, usdt-rls, ton-rls, doge-rls).
-     * 2. CoinGecko Public API (Secondary Fallback)
-     * 3. Binance Public API (Tertiary Fallback)
-     * 4. Verified 2026 Market Baseline (USDT = 268,755 Toman)
+     * Immediate 1-tap execution path optimized for 1m/3m/5m scalping:
+     * Uses MetaApi Cloud REST when configured, falls back to saved EA Webhook,
+     * or copies formatted MT5 parameters & launches MetaTrader directly.
      */
-    fun fetchRealTimeData() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _isLoadingPrice.value = true
-            val asset = _selectedAsset.value
-            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    fun quickExecuteOpportunity(opp: ScannerOpportunity, context: Context) {
+        if (opp.direction == "NO_TRADE") {
+            _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                "این تحلیل در وضعیت خنثی (NO_TRADE) است و نقطه ورود فعالی ندارد."
+            )
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val prevExec = lastQuickExecTimes[opp.id] ?: 0L
+        if (nowMs - prevExec < 1_500L || _quickExecutionStatus.value is QuickExecutionStatus.Sending) {
+            return
+        }
+        lastQuickExecTimes[opp.id] = nowMs
 
-            // 1. PRIMARY PRIORITY: NOBITEX PUBLIC API VIA RETROFIT (apidocs.nobitex.ir)
-            val (statsResp, connState) = nobitexRepo.getMarketStats()
-            _nobitexConnectionState.value = connState
-            _serverPriority.value = connState.statusMessageFa
+        val entryVal = if (opp.entryPriceValue > 0.0) opp.entryPriceValue else parseNumericPrice(opp.entryPrice) ?: 0.0
+        val slVal = if (opp.stopLossValue > 0.0) opp.stopLossValue else parseNumericPrice(opp.stopLoss) ?: 0.0
+        val tp1Val = if (opp.tp1Value > 0.0) opp.tp1Value else parseNumericPrice(opp.tp1) ?: 0.0
+        if (entryVal <= 0.0 || slVal <= 0.0 || tp1Val <= 0.0) {
+            _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                "مقادیر قیمت ورود یا حد ضرر/سود برای اجرای سریع معتبر نیستند."
+            )
+            return
+        }
 
-            if (statsResp != null && !statsResp.stats.isNullOrEmpty()) {
-                val stats = statsResp.stats
-                val usdtStats = stats["usdt-rls"] ?: stats["usdt-irt"]
-                val rawUsdtRls = usdtStats?.latest?.toDoubleOrNull() ?: 2687550.0
-                val usdtToman = if (rawUsdtRls > 500000.0) rawUsdtRls / 10.0 else rawUsdtRls
-                val usdtDayChange = usdtStats?.dayChange?.toDoubleOrNull() ?: -0.14
-                val usdtHigh = (usdtStats?.dayHigh?.toDoubleOrNull() ?: (rawUsdtRls * 1.01)) / 10.0
-                val usdtLow = (usdtStats?.dayLow?.toDoubleOrNull() ?: (rawUsdtRls * 0.99)) / 10.0
-                val usdtVol = usdtStats?.volumeSrc?.toDoubleOrNull() ?: 1573319.0
+        val cfg = _metaTraderBridgeConfig.value
+        val lotSize = computeRecommendedLot(opp.symbol, entryVal, slVal)
+        val mtSymbol = formatMtBrokerSymbol(opp.symbol, cfg.brokerSuffix)
+        val isIrt = opp.symbol.contains("IRT", ignoreCase = true)
+        val isLimit = !cfg.useMarketOrderForQuickEntry && opp.suggestedOrderType.contains("LIMIT", ignoreCase = true)
+        val orderType = when {
+            isLimit && opp.direction == "SHORT" -> "SELL_LIMIT"
+            isLimit -> "BUY_LIMIT"
+            opp.direction == "SHORT" -> "SELL"
+            else -> "BUY"
+        }
 
-                val updatedMarkets = mutableListOf<NobitexMarketItem>()
-                updatedMarkets.add(
-                    NobitexMarketItem(
-                        symbol = "USDT/IRT",
-                        nameFa = "تتر (دلار)",
-                        nameEn = "Tether",
-                        priceUsdt = 1.0,
-                        priceToman = usdtToman,
-                        dayChange = usdtDayChange,
-                        dayHighToman = usdtHigh,
-                        dayLowToman = usdtLow,
-                        volume24h = usdtVol
-                    )
-                )
+        fun fmtOut(v: Double): String = when {
+            isIrt -> String.format(Locale.US, "%,.0f تومان", v)
+            v < 1.0 -> String.format(Locale.US, "$%.4f", v)
+            else -> String.format(Locale.US, "$%,.2f", v)
+        }
 
-                val activeSymbols = _watchlistSymbols.value
-                val pairConfigs = activeSymbols.filter { it != "USDT/IRT" }.map { sym ->
-                    val (fa, en) = catalogMetadata(sym)
-                    Triple(sym, fa, en)
-                }
+        val effectiveMode = when {
+            isIrt -> MetaTraderExecutionMode.LAUNCH_ONLY
+            cfg.executionMode == MetaTraderExecutionMode.METAAPI -> MetaTraderExecutionMode.METAAPI
+            cfg.executionMode == MetaTraderExecutionMode.WEBHOOK -> MetaTraderExecutionMode.WEBHOOK
+            cfg.executionMode == MetaTraderExecutionMode.LAUNCH_ONLY -> MetaTraderExecutionMode.LAUNCH_ONLY
+            cfg.hasSelfHostedBridge -> MetaTraderExecutionMode.WEBHOOK
+            cfg.hasMetaApiCredentials -> MetaTraderExecutionMode.METAAPI
+            cfg.hasWebhookUrl -> MetaTraderExecutionMode.WEBHOOK
+            else -> MetaTraderExecutionMode.LAUNCH_ONLY
+        }
 
-                for ((sym, faName, enName) in pairConfigs) {
-                    val key = sym.lowercase()
-                    val rlsObj = stats["$key-rls"] ?: stats["$key-irt"]
-                    val usdtObj = stats["$key-usdt"]
-
-                    val rawRls = rlsObj?.latest?.toDoubleOrNull() ?: 0.0
-                    val cryptoToman = if (rawRls > 0.0) rawRls / 10.0 else 0.0
-                    var cryptoUsdt = usdtObj?.latest?.toDoubleOrNull() ?: 0.0
-
-                    if (cryptoUsdt == 0.0 && cryptoToman > 0.0 && usdtToman > 0.0) {
-                        cryptoUsdt = cryptoToman / usdtToman
-                    }
-                    var finalToman = if (cryptoToman > 0.0) cryptoToman else (cryptoUsdt * usdtToman)
-                    var change = usdtObj?.dayChange?.toDoubleOrNull()
-                        ?: rlsObj?.dayChange?.toDoubleOrNull()
-                        ?: 0.0
-                    var high = ((rlsObj?.dayHigh?.toDoubleOrNull() ?: (rawRls * 1.015)) / 10.0).coerceAtLeast(finalToman)
-                    var low = ((rlsObj?.dayLow?.toDoubleOrNull() ?: (rawRls * 0.985)) / 10.0).coerceAtMost(finalToman)
-                    var vol = rlsObj?.volumeSrc?.toDoubleOrNull()
-                        ?: usdtObj?.volumeSrc?.toDoubleOrNull()
-                        ?: 100.0
-
-                    if (cryptoUsdt <= 0.0) {
-                        val global = fetchGlobalSpotTicker(sym)
-                        if (global != null) {
-                            cryptoUsdt = global.first
-                            change = global.second
-                            vol = global.third
-                            finalToman = cryptoUsdt * usdtToman
-                            high = finalToman * 1.018
-                            low = finalToman * 0.982
-                        }
-                    }
-
-                    if (finalToman > 0.0 && cryptoUsdt > 0.0) {
-                        updatedMarkets.add(
-                            NobitexMarketItem(
-                                symbol = sym,
-                                nameFa = faName,
-                                nameEn = enName,
-                                priceUsdt = cryptoUsdt,
-                                priceToman = finalToman,
-                                dayChange = change,
-                                dayHighToman = high,
-                                dayLowToman = low,
-                                volume24h = vol
-                            )
+        quickExecJob?.cancel()
+        quickExecJob = viewModelScope.launch {
+            when (effectiveMode) {
+                MetaTraderExecutionMode.METAAPI -> {
+                    if (!cfg.hasMetaApiCredentials) {
+                        _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                            message = "ابتدا آدرس سرور شخصی AWS MT5 یا توکن MetaApi را در تنظیمات (بیشتر > پل متاتریدر) وارد کنید.",
+                            needsBridgeSetup = true
                         )
-                    }
-                }
-
-                if (updatedMarkets.isNotEmpty()) {
-                    _nobitexMarkets.value = updatedMarkets
-                }
-
-                if (asset == "USDT/IRT") {
-                    val sign = if (usdtDayChange >= 0) "+" else ""
-                    _price.value = String.format(Locale.US, "%,.0f تومان", usdtToman)
-                    _tomanPrice.value = _price.value
-                    _change.value = "$sign${String.format(Locale.US, "%.2f", usdtDayChange)}%"
-                    _dataSource.value = if (connState.isLive) "نوبیتکس زنده (Retrofit)" else "نوبیتکس (آخرین دریافت معتبر)"
-                    _lastUpdated.value = connState.lastUpdatedTime
-                    _isLoadingPrice.value = false
-                    updateLiveTickingCandle(usdtToman.toFloat())
-                    updateAdvisorSetupFromChecklist()
-                    fetchNobitexData()
-                    return@launch
-                } else {
-                    val selectedItem = updatedMarkets.find { it.symbol == asset }
-                    if (selectedItem != null) {
-                        val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                        _price.value = formatter.format(selectedItem.priceUsdt)
-                        _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", selectedItem.priceToman)
-                        val sign = if (selectedItem.dayChange >= 0) "+" else ""
-                        _change.value = "$sign${String.format(Locale.US, "%.2f", selectedItem.dayChange)}%"
-                        _dataSource.value = if (connState.isLive) "نوبیتکس زنده (Retrofit)" else "نوبیتکس (آخرین دریافت معتبر)"
-                        _lastUpdated.value = connState.lastUpdatedTime
-                        _isLoadingPrice.value = false
-                        updateLiveTickingCandle(selectedItem.priceUsdt.toFloat())
-                        updateAdvisorSetupFromChecklist()
-                        fetchNobitexData()
                         return@launch
                     }
-                }
-            }
-
-            val nobitexStatsUrls = listOf(
-                "https://apiv2.nobitex.ir/market/stats",
-                "https://api.nobitex.ir/market/stats"
-            )
-
-            for (url in nobitexStatsUrls) {
-                try {
-                    val request = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
-                        .build()
-                    val response = client.newCall(request).execute()
-
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val json = JSONObject(body)
-                        val stats = json.optJSONObject("stats")
-
-                        if (stats != null) {
-                            // Extract Tether to Rial / Toman
-                            val usdtStats = stats.optJSONObject("usdt-rls") ?: stats.optJSONObject("usdt-irt")
-                            val rawUsdtRls = usdtStats?.optString("latest")?.toDoubleOrNull() ?: 2687550.0
-                            val usdtToman = if (rawUsdtRls > 500000.0) rawUsdtRls / 10.0 else rawUsdtRls
-                            val usdtDayChange = usdtStats?.optString("dayChange")?.toDoubleOrNull() ?: -0.14
-                            val usdtHigh = (usdtStats?.optString("dayHigh")?.toDoubleOrNull() ?: (rawUsdtRls * 1.01)) / 10.0
-                            val usdtLow = (usdtStats?.optString("dayLow")?.toDoubleOrNull() ?: (rawUsdtRls * 0.99)) / 10.0
-                            val usdtVol = usdtStats?.optString("volumeSrc")?.toDoubleOrNull() ?: 1573319.0
-
-                            // Build comprehensive multi-asset list from Nobitex
-                            val updatedMarkets = mutableListOf<NobitexMarketItem>()
-
-                            // 1. USDT / IRT
-                            updatedMarkets.add(
-                                NobitexMarketItem(
-                                    symbol = "USDT/IRT",
-                                    nameFa = "تتر (دلار)",
-                                    nameEn = "Tether",
-                                    priceUsdt = 1.0,
-                                    priceToman = usdtToman,
-                                    dayChange = usdtDayChange,
-                                    dayHighToman = usdtHigh,
-                                    dayLowToman = usdtLow,
-                                    volume24h = usdtVol
-                                )
+                    _quickExecutionStatus.value = QuickExecutionStatus.Sending(
+                        symbol = mtSymbol,
+                        direction = opp.direction,
+                        channelLabel = "MetaApi Cloud (${opp.timeframe})"
+                    )
+                    val res = metaApiClient.placeTradeOrder(
+                        config = cfg,
+                        brokerSymbol = mtSymbol,
+                        direction = opp.direction,
+                        volumeLots = lotSize,
+                        entryPrice = entryVal,
+                        stopLoss = slVal,
+                        takeProfit = tp1Val,
+                        isLimitOrder = isLimit,
+                        comment = "QS ${opp.timeframe} ${opp.symbol}"
+                    )
+                    res.fold(
+                        onSuccess = { tradeRes ->
+                            val ticketTag = tradeRes.orderId ?: "OK"
+                            executeTrade(
+                                symbol = opp.symbol,
+                                direction = opp.direction,
+                                entryPrice = fmtOut(entryVal),
+                                customSl = fmtOut(slVal),
+                                customTp = fmtOut(tp1Val),
+                                customRiskReward = opp.riskReward,
+                                lotSize = lotSize,
+                                platform = "MetaApi #$ticketTag ($orderType)"
                             )
-
-                            val activeSymbols = _watchlistSymbols.value
-                            val pairConfigs = activeSymbols.filter { it != "USDT/IRT" }.map { sym ->
-                                val (fa, en) = catalogMetadata(sym)
-                                Triple(sym, fa, en)
-                            }
-
-                            for ((sym, faName, enName) in pairConfigs) {
-                                val key = sym.lowercase()
-                                val rlsObj = stats.optJSONObject("$key-rls") ?: stats.optJSONObject("$key-irt")
-                                val usdtObj = stats.optJSONObject("$key-usdt")
-
-                                val rawRls = rlsObj?.optString("latest")?.toDoubleOrNull() ?: 0.0
-                                val cryptoToman = if (rawRls > 0.0) rawRls / 10.0 else 0.0
-                                var cryptoUsdt = usdtObj?.optString("latest")?.toDoubleOrNull() ?: 0.0
-
-                                if (cryptoUsdt == 0.0 && cryptoToman > 0.0 && usdtToman > 0.0) {
-                                    cryptoUsdt = cryptoToman / usdtToman
-                                }
-
-                                var finalToman = if (cryptoToman > 0.0) cryptoToman else (cryptoUsdt * usdtToman)
-                                var change = usdtObj?.optString("dayChange")?.toDoubleOrNull()
-                                    ?: rlsObj?.optString("dayChange")?.toDoubleOrNull()
-                                    ?: 0.0
-                                var high = ((rlsObj?.optString("dayHigh")?.toDoubleOrNull() ?: (rawRls * 1.015)) / 10.0).coerceAtLeast(finalToman)
-                                var low = ((rlsObj?.optString("dayLow")?.toDoubleOrNull() ?: (rawRls * 0.985)) / 10.0).coerceAtMost(finalToman)
-                                var vol = rlsObj?.optString("volumeSrc")?.toDoubleOrNull()
-                                    ?: usdtObj?.optString("volumeSrc")?.toDoubleOrNull()
-                                    ?: 100.0
-
-                                if (cryptoUsdt <= 0.0) {
-                                    val global = fetchGlobalSpotTicker(sym)
-                                    if (global != null) {
-                                        cryptoUsdt = global.first
-                                        change = global.second
-                                        vol = global.third
-                                        finalToman = cryptoUsdt * usdtToman
-                                        high = finalToman * 1.018
-                                        low = finalToman * 0.982
-                                    }
-                                }
-
-                                if (finalToman > 0.0 && cryptoUsdt > 0.0) {
-                                    updatedMarkets.add(
-                                        NobitexMarketItem(
-                                            symbol = sym,
-                                            nameFa = faName,
-                                            nameEn = enName,
-                                            priceUsdt = cryptoUsdt,
-                                            priceToman = finalToman,
-                                            dayChange = change,
-                                            dayHighToman = high,
-                                            dayLowToman = low,
-                                            volume24h = vol
-                                        )
-                                    )
-                                }
-                            }
-
-                            if (updatedMarkets.isNotEmpty()) {
-                                _nobitexMarkets.value = updatedMarkets
-                            }
-
-                            // Update UI fields for selectedAsset
-                            if (asset == "USDT/IRT") {
-                                val sign = if (usdtDayChange >= 0) "+" else ""
-                                _price.value = String.format(Locale.US, "%,.0f تومان", usdtToman)
-                                _tomanPrice.value = _price.value
-                                _change.value = "$sign${String.format(Locale.US, "%.2f", usdtDayChange)}%"
-                                _dataSource.value = "نوبیتکس زنده (Nobitex Primary)"
-                                _serverPriority.value = "نوبیتکس زنده (اتصال مستقیم)"
-                                _lastUpdated.value = timeFormat.format(Date())
-                                _isLoadingPrice.value = false
-                                updateLiveTickingCandle(usdtToman.toFloat())
-                                updateAdvisorSetupFromChecklist()
-                                fetchNobitexData()
-                                return@launch
-                            } else {
-                                val selectedItem = updatedMarkets.find { it.symbol == asset }
-                                if (selectedItem != null) {
-                                    val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                                    _price.value = formatter.format(selectedItem.priceUsdt)
-                                    _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", selectedItem.priceToman)
-                                    val sign = if (selectedItem.dayChange >= 0) "+" else ""
-                                    _change.value = "$sign${String.format(Locale.US, "%.2f", selectedItem.dayChange)}%"
-                                    _dataSource.value = "نوبیتکس زنده (Nobitex Primary)"
-                                    _serverPriority.value = "نوبیتکس زنده (اتصال مستقیم)"
-                                    _lastUpdated.value = timeFormat.format(Date())
-                                    _isLoadingPrice.value = false
-                                    updateLiveTickingCandle(selectedItem.priceUsdt.toFloat())
-                                    updateAdvisorSetupFromChecklist()
-                                    fetchNobitexData()
-                                    return@launch
-                                }
-                            }
+                            _quickExecutionStatus.value = QuickExecutionStatus.Success(
+                                method = "MetaApi",
+                                message = "سفارش فوری $mtSymbol ($orderType • ${String.format(Locale.US, "%.2f", lotSize)} Lot) مستقیم در متاتریدر ثبت شد (#$ticketTag).",
+                                brokerOrderId = tradeRes.orderId
+                            )
+                        },
+                        onFailure = { err ->
+                            _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                                message = err.message ?: "خطا در ارسال سفارش MetaApi",
+                                needsBridgeSetup = true
+                            )
                         }
+                    )
+                }
+
+                MetaTraderExecutionMode.WEBHOOK -> {
+                    if (!cfg.hasWebhookUrl) {
+                        _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                            message = "ابتدا آدرس سرور شخصی AWS MT5 یا وب‌هوک را در تنظیمات (بیشتر > پل متاتریدر) وارد کنید.",
+                            needsBridgeSetup = true
+                        )
+                        return@launch
                     }
-                } catch (e: Exception) {
-                    Log.w("MarketData", "Nobitex primary attempt failed at $url: ${e.message}")
+                    _quickExecutionStatus.value = QuickExecutionStatus.Sending(
+                        symbol = mtSymbol,
+                        direction = opp.direction,
+                        channelLabel = "AWS MT5 (${opp.timeframe})"
+                    )
+                    val lotStr = String.format(Locale.US, "%.2f", lotSize)
+                    val res = metaApiClient.placeSelfHostedOrder(
+                        config = cfg,
+                        brokerSymbol = mtSymbol,
+                        direction = opp.direction,
+                        volumeLots = lotSize,
+                        entryPrice = entryVal,
+                        stopLoss = slVal,
+                        takeProfit = tp1Val,
+                        isLimitOrder = isLimit,
+                        timeframe = opp.timeframe,
+                        comment = "QS ${opp.timeframe} ${opp.symbol}"
+                    )
+                    res.fold(
+                        onSuccess = { tradeRes ->
+                            val ticketTag = tradeRes.orderId ?: "OK"
+                            executeTrade(
+                                symbol = opp.symbol,
+                                direction = opp.direction,
+                                entryPrice = fmtOut(entryVal),
+                                customSl = fmtOut(slVal),
+                                customTp = fmtOut(tp1Val),
+                                customRiskReward = opp.riskReward,
+                                lotSize = lotSize,
+                                platform = "AWS MT5 #$ticketTag ($orderType)"
+                            )
+                            _quickExecutionStatus.value = QuickExecutionStatus.Success(
+                                method = "AWS MT5",
+                                message = "سفارش فوری $mtSymbol ($orderType • $lotStr Lot) مستقیم در متاتریدر AWS ثبت شد (#$ticketTag).",
+                                brokerOrderId = tradeRes.orderId
+                            )
+                        },
+                        onFailure = { err ->
+                            _quickExecutionStatus.value = QuickExecutionStatus.Error(
+                                message = err.message ?: "خطا در ارسال سفارش به سرور AWS MT5",
+                                needsBridgeSetup = true
+                            )
+                        }
+                    )
+                }
+
+                MetaTraderExecutionMode.LAUNCH_ONLY, MetaTraderExecutionMode.AUTO -> {
+                    val req = OrderExecutionRequest(
+                        symbol = opp.symbol,
+                        direction = opp.direction,
+                        entryPrice = fmtOut(entryVal),
+                        stopLoss = fmtOut(slVal),
+                        tp1 = fmtOut(tp1Val),
+                        tp2 = opp.tp2,
+                        tp3 = opp.tp3,
+                        riskReward = opp.riskReward,
+                        grade = opp.grade,
+                        defaultLot = lotSize,
+                        source = "ورود سریع ${opp.timeframe}",
+                        entryPriceValue = entryVal,
+                        stopLossValue = slVal,
+                        tp1Value = tp1Val,
+                        tp2Value = opp.tp2Value,
+                        tp3Value = opp.tp3Value,
+                        playbook = opp.playbook,
+                        suggestedOrderType = orderType
+                    )
+                    val opened = launchMetaTraderOrder(
+                        context = context,
+                        request = req,
+                        lotSize = lotSize,
+                        preferMt5 = cfg.preferMt5,
+                        symbolSuffix = cfg.brokerSuffix,
+                        onlyIfInstalled = true
+                    )
+                    executeTrade(
+                        symbol = opp.symbol,
+                        direction = opp.direction,
+                        entryPrice = fmtOut(entryVal),
+                        customSl = fmtOut(slVal),
+                        customTp = fmtOut(tp1Val),
+                        customRiskReward = opp.riskReward,
+                        lotSize = lotSize,
+                        platform = if (isIrt) "Simulation (IRT)" else "MT${if (cfg.preferMt5) "5" else "4"} Quick Launch"
+                    )
+                    val lotStr = String.format(Locale.US, "%.2f", lotSize)
+                    _quickExecutionStatus.value = QuickExecutionStatus.Success(
+                        method = "MT${if (cfg.preferMt5) "5" else "4"}",
+                        message = if (opened) {
+                            "اطلاعات $mtSymbol ($lotStr Lot • SL/TP) کپی و متاتریدر باز شد. برای ثبت خودکار، MetaApi رایگان را در تنظیمات وصل کنید."
+                        } else {
+                            "اطلاعات $mtSymbol ($lotStr Lot • SL/TP) در حافظه کپی شد و در ژورنال ثبت گردید (MT5 نصب نیست)."
+                        }
+                    )
                 }
             }
+        }
+    }
 
-            // Always trigger Nobitex depth concurrently
-            fetchNobitexData()
-
-            // 2. SECONDARY IRANIAN EXCHANGE: WALLEX OFFICIAL API (api.wallex.ir)
+    suspend fun dispatchMql5Webhook(webhookUrl: String, jsonPayload: String): Result<String> =
+        withContext(Dispatchers.IO) {
             try {
-                val wallexUrl = "https://api.wallex.ir/v1/markets"
-                val request = Request.Builder()
-                    .url(wallexUrl)
-                    .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
-                    .build()
-                val response = client.newCall(request).execute()
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: ""
-                    val json = JSONObject(body)
-                    val symbols = json.optJSONObject("result")?.optJSONObject("symbols")
-                    if (symbols != null) {
-                        val usdtObj = symbols.optJSONObject("USDTTMN")?.optJSONObject("stats")
-                        val usdtToman = usdtObj?.optString("lastPrice")?.toDoubleOrNull() ?: 268885.0
-                        val usdtChange = usdtObj?.optDouble("24h_ch", 0.0) ?: 0.0
+                val trimmed = webhookUrl.trim()
+                if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+                    return@withContext Result.failure(IllegalArgumentException("آدرس سرور AWS / وب‌هوک باید با https:// یا http:// شروع شود."))
+                }
+                val targetUrl = if (trimmed.endsWith("/order", ignoreCase = true) || trimmed.contains("/webhook", ignoreCase = true)) {
+                    trimmed
+                } else {
+                    "${MetaApiBridgeClient.normalizeBridgeBaseUrl(trimmed)}/order"
+                }
+                val body = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType())
+                val reqBuilder = Request.Builder().url(targetUrl).post(body)
+                val secret = _metaTraderBridgeConfig.value.bridgeSecret.trim()
+                if (secret.isNotBlank()) {
+                    reqBuilder.header("X-Bridge-Key", secret)
+                }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        Result.success("HTTP ${resp.code}")
+                    } else {
+                        Result.failure(RuntimeException("خطای سرور وب‌هوک / AWS: HTTP ${resp.code}"))
+                    }
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
 
-                        val updatedMarkets = mutableListOf<NobitexMarketItem>()
+    /**
+     * Fetches real-time prices strictly according to `_selectedExchangeSource`.
+     * In explicit exchange mode, unavailable symbols produce explicit per-symbol error warnings
+     * without silently falling back to another exchange.
+     */
+    fun fetchRealTimeData() {
+        realtimeJob?.cancel()
+        realtimeJob = viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingPrice.value = true
+            val asset = _selectedAsset.value
+            val nowMs = System.currentTimeMillis()
+            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            val activeSource = _selectedExchangeSource.value
+            val watchlist = _watchlistSymbols.value
+
+            try {
+                if (activeSource != ExchangeSource.AUTO) {
+                    fetchStrictExchangeMarkets(asset, activeSource, watchlist, nowMs, timeFormat)
+                    return@launch
+                }
+
+                // AUTO CASCADE MODE: Nobitex (+ TwelveData for XAU/USD + Global spot fill for non-Nobitex coins) -> Wallex -> Global
+                val errors = mutableMapOf<String, String>()
+                val (statsResp, connState) = nobitexRepo.getMarketStats()
+                _nobitexConnectionState.value = connState
+                _serverPriority.value = connState.statusMessageFa
+
+                if (statsResp != null && !statsResp.stats.isNullOrEmpty()) {
+                    val stats = statsResp.stats
+                    val (usdtKeyUsed, usdtStats) = when {
+                        stats.containsKey("usdt-irt") -> "usdt-irt" to stats["usdt-irt"]
+                        else -> "usdt-rls" to stats["usdt-rls"]
+                    }
+                    val usdtToman = ohlcvRepo.normalizeNobitexMarketPrice(
+                        usdtStats?.latest?.toDoubleOrNull() ?: 0.0,
+                        usdtKeyUsed
+                    )
+                    val usdtDayChange = usdtStats?.dayChange?.toDoubleOrNull() ?: 0.0
+                    val usdtHigh = ohlcvRepo.normalizeNobitexMarketPrice(usdtStats?.dayHigh?.toDoubleOrNull() ?: 0.0, usdtKeyUsed)
+                    val usdtLow = ohlcvRepo.normalizeNobitexMarketPrice(usdtStats?.dayLow?.toDoubleOrNull() ?: 0.0, usdtKeyUsed)
+                    val usdtVol = usdtStats?.volumeSrc?.toDoubleOrNull() ?: 0.0
+
+                    val updatedMarkets = mutableListOf<NobitexMarketItem>()
+                    val usdtPricesMap = mutableMapOf<String, Double>()
+
+                    if (usdtToman > 0.0) {
                         updatedMarkets.add(
                             NobitexMarketItem(
                                 symbol = "USDT/IRT",
@@ -2039,506 +2074,597 @@ class MarketDataViewModel : ViewModel() {
                                 nameEn = "Tether",
                                 priceUsdt = 1.0,
                                 priceToman = usdtToman,
-                                dayChange = usdtChange,
-                                dayHighToman = usdtToman * 1.01,
-                                dayLowToman = usdtToman * 0.99,
-                                volume24h = 1573319.0
+                                dayChange = usdtDayChange,
+                                dayHighToman = usdtHigh.takeIf { it > 0.0 } ?: usdtToman,
+                                dayLowToman = usdtLow.takeIf { it > 0.0 } ?: usdtToman,
+                                volume24h = usdtVol
                             )
                         )
+                    }
 
-                        val pairMapping = listOf(
-                            Triple("BTC", "BTCTMN", "BTCUSDT"),
-                            Triple("ETH", "ETHTMN", "ETHUSDT"),
-                            Triple("SOL", "SOLTMN", "SOLUSDT"),
-                            Triple("TON", "TONTMN", "TONUSDT"),
-                            Triple("DOGE", "DOGETMN", "DOGEUSDT")
-                        )
-
-                        for ((sym, tmnKey, usdtKey) in pairMapping) {
-                            val tmnStats = symbols.optJSONObject(tmnKey)?.optJSONObject("stats")
-                            val usdtStats = symbols.optJSONObject(usdtKey)?.optJSONObject("stats")
-
-                            val tmnPrice = tmnStats?.optString("lastPrice")?.toDoubleOrNull() ?: 0.0
-                            var usdtPrice = usdtStats?.optString("lastPrice")?.toDoubleOrNull() ?: 0.0
-                            if (usdtPrice == 0.0 && tmnPrice > 0.0 && usdtToman > 0.0) {
-                                usdtPrice = tmnPrice / usdtToman
-                            }
-                            val finalToman = if (tmnPrice > 0.0) tmnPrice else (usdtPrice * usdtToman)
-                            val ch = tmnStats?.optDouble("24h_ch", 0.0)
-                                ?: usdtStats?.optDouble("24h_ch", 0.0)
-                                ?: 0.0
-
-                            val faName = when(sym) { "BTC"->"بیت‌کوین" "ETH"->"اتریوم" "SOL"->"سولانا" "TON"->"تون‌کوین" else->"دوج‌کوین" }
-                            val enName = when(sym) { "BTC"->"Bitcoin" "ETH"->"Ethereum" "SOL"->"Solana" "TON"->"Toncoin" else->"Dogecoin" }
-
-                            if (finalToman > 0.0) {
+                    var goldFeedSourceLabel = if (ohlcvRepo.hasMetaApiMarketDataActive()) {
+                        "AronMarkets MT5 (XAUUSD)"
+                    } else {
+                        "OKX / Binance Gold (XAUT/PAXG)"
+                    }
+                    for (sym in watchlist.filter { it != "USDT/IRT" }) {
+                        val (faName, enName) = catalogMetadata(sym)
+                        if (ohlcvRepo.isGoldSymbol(sym)) {
+                            val td = ohlcvRepo.fetchGlobalSpotTicker("XAU/USD")
+                            if (td != null && td.lastUsdt > 0.0) {
+                                _missingTwelveDataKey.value = false
+                                goldFeedSourceLabel = td.source
+                                usdtPricesMap[sym] = td.lastUsdt
                                 updatedMarkets.add(
                                     NobitexMarketItem(
                                         symbol = sym,
                                         nameFa = faName,
                                         nameEn = enName,
-                                        priceUsdt = usdtPrice,
-                                        priceToman = finalToman,
-                                        dayChange = ch,
-                                        dayHighToman = finalToman * 1.015,
-                                        dayLowToman = finalToman * 0.985,
-                                        volume24h = 50000.0
+                                        priceUsdt = td.lastUsdt,
+                                        priceToman = if (usdtToman > 0.0) td.lastUsdt * usdtToman else 0.0,
+                                        dayChange = td.change24hPct,
+                                        dayHighToman = if (usdtToman > 0.0) td.high24h * usdtToman else 0.0,
+                                        dayLowToman = if (usdtToman > 0.0) td.low24h * usdtToman else 0.0,
+                                        volume24h = td.volume24h
                                     )
                                 )
+                            } else {
+                                errors[sym] = td?.errorMessage ?: "داده اونس جهانی طلا دریافت نشد."
+                            }
+                            continue
+                        }
+
+                        val key = sym.lowercase()
+                        val (rlsKeyUsed, rlsObj) = when {
+                            stats.containsKey("$key-irt") -> "$key-irt" to stats["$key-irt"]
+                            else -> "$key-rls" to stats["$key-rls"]
+                        }
+                        val usdtObj = stats["$key-usdt"]
+
+                        val rawRls = rlsObj?.latest?.toDoubleOrNull() ?: 0.0
+                        val cryptoToman = ohlcvRepo.normalizeNobitexMarketPrice(rawRls, rlsKeyUsed)
+                        var cryptoUsdt = usdtObj?.latest?.toDoubleOrNull() ?: 0.0
+
+                        if (cryptoUsdt <= 0.0 && cryptoToman > 0.0 && usdtToman > 0.0) {
+                            cryptoUsdt = cryptoToman / usdtToman
+                        }
+                        var finalToman = when {
+                            cryptoToman > 0.0 -> cryptoToman
+                            cryptoUsdt > 0.0 && usdtToman > 0.0 -> cryptoUsdt * usdtToman
+                            else -> 0.0
+                        }
+                        var dayChange = usdtObj?.dayChange?.toDoubleOrNull() ?: rlsObj?.dayChange?.toDoubleOrNull() ?: 0.0
+                        var highToman = ohlcvRepo.normalizeNobitexMarketPrice(rlsObj?.dayHigh?.toDoubleOrNull() ?: 0.0, rlsKeyUsed)
+                        var lowToman = ohlcvRepo.normalizeNobitexMarketPrice(rlsObj?.dayLow?.toDoubleOrNull() ?: 0.0, rlsKeyUsed)
+                        var vol = usdtObj?.volumeSrc?.toDoubleOrNull() ?: rlsObj?.volumeSrc?.toDoubleOrNull() ?: 0.0
+
+                        if (cryptoUsdt <= 0.0) {
+                            val global = ohlcvRepo.fetchGlobalSpotTicker(sym)
+                            if (global != null && global.lastUsdt > 0.0) {
+                                cryptoUsdt = global.lastUsdt
+                                dayChange = global.change24hPct
+                                vol = global.volume24h
+                                finalToman = if (usdtToman > 0.0) cryptoUsdt * usdtToman else 0.0
+                                highToman = if (usdtToman > 0.0) global.high24h * usdtToman else 0.0
+                                lowToman = if (usdtToman > 0.0) global.low24h * usdtToman else 0.0
                             }
                         }
 
-                        if (updatedMarkets.size >= 4) {
-                            _nobitexMarkets.value = updatedMarkets
+                        if (cryptoUsdt > 0.0) {
+                            usdtPricesMap[sym] = cryptoUsdt
+                            updatedMarkets.add(
+                                NobitexMarketItem(
+                                    symbol = sym,
+                                    nameFa = faName,
+                                    nameEn = enName,
+                                    priceUsdt = cryptoUsdt,
+                                    priceToman = finalToman,
+                                    dayChange = dayChange,
+                                    dayHighToman = highToman.takeIf { it > 0.0 } ?: finalToman,
+                                    dayLowToman = lowToman.takeIf { it > 0.0 } ?: finalToman,
+                                    volume24h = vol
+                                )
+                            )
+                        } else {
+                            errors[sym] = "قیمت زنده $sym در نوبیتکس و صرافی‌های جهانی در دسترس نیست."
                         }
+                    }
 
-                        if (asset == "USDT/IRT") {
-                            val sign = if (usdtChange >= 0) "+" else ""
-                            _price.value = String.format(Locale.US, "%,.0f تومان", usdtToman)
+                    _symbolFeedErrors.value = errors
+                    if (updatedMarkets.isNotEmpty()) {
+                        _nobitexMarkets.value = updatedMarkets
+                        evaluateOpenTradesAgainstLivePrices(usdtPricesMap, usdtToman)
+
+                        val freshStatus = if (connState.isLive) FreshnessStatus.LIVE else FreshnessStatus.STALE
+                        val timeLabel = connState.lastUpdatedTime.ifBlank { timeFormat.format(Date(nowMs)) }
+                        _dataFreshness.value = DataFreshnessState(
+                            status = freshStatus,
+                            lastUpdatedMs = nowMs,
+                            lastUpdatedLabel = timeLabel,
+                            source = if (connState.isLive) "خودکار (نوبیتکس + جهانی)" else "نوبیتکس (کش)"
+                        )
+
+                        if (asset == "USDT/IRT" && usdtToman > 0.0) {
+                            val sign = if (usdtDayChange >= 0) "+" else ""
+                            _price.value = formatAssetPrice(usdtToman, isToman = true)
                             _tomanPrice.value = _price.value
-                            _change.value = "$sign${String.format(Locale.US, "%.2f", usdtChange)}%"
-                            _dataSource.value = "صرافی والکس (پشتیبان نوبیتکس)"
-                            _serverPriority.value = "والکس ایران (پشتیبان معتبر)"
-                            _lastUpdated.value = timeFormat.format(Date())
+                            _change.value = "$sign${String.format(Locale.US, "%.2f", usdtDayChange)}%"
+                            _dataSource.value = if (connState.isLive) "نوبیتکس زنده (Retrofit)" else "نوبیتکس (کش)"
+                            _lastUpdated.value = timeLabel
                             _isLoadingPrice.value = false
+                            updateLiveTickingCandle(usdtToman)
                             updateAdvisorSetupFromChecklist()
+                            fetchNobitexData()
                             return@launch
                         } else {
-                            val selectedItem = updatedMarkets.find { it.symbol == asset }
-                            if (selectedItem != null) {
-                                val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                                _price.value = formatter.format(selectedItem.priceUsdt)
-                                _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", selectedItem.priceToman)
-                                val sign = if (selectedItem.dayChange >= 0) "+" else ""
-                                _change.value = "$sign${String.format(Locale.US, "%.2f", selectedItem.dayChange)}%"
-                                _dataSource.value = "صرافی والکس (پشتیبان نوبیتکس)"
-                                _serverPriority.value = "والکس ایران (پشتیبان معتبر)"
-                                _lastUpdated.value = timeFormat.format(Date())
+                            val sel = updatedMarkets.find { it.symbol == asset }
+                            if (sel != null) {
+                                _price.value = formatAssetPrice(sel.priceUsdt, isToman = false)
+                                _tomanPrice.value = if (sel.priceToman > 0.0) formatAssetPrice(sel.priceToman, isToman = true) else "--"
+                                val sign = if (sel.dayChange >= 0) "+" else ""
+                                _change.value = "$sign${String.format(Locale.US, "%.2f", sel.dayChange)}%"
+                                _dataSource.value = if (ohlcvRepo.isGoldSymbol(asset)) goldFeedSourceLabel else if (connState.isLive) "خودکار (نوبیتکس + جهانی)" else "نوبیتکس (کش)"
+                                _lastUpdated.value = timeLabel
                                 _isLoadingPrice.value = false
+                                updateLiveTickingCandle(sel.priceUsdt)
                                 updateAdvisorSetupFromChecklist()
+                                fetchNobitexData()
                                 return@launch
+                            } else {
+                                _price.value = "--"
+                                _tomanPrice.value = "--"
+                                _change.value = "--"
                             }
                         }
                     }
                 }
-            } catch (e: Exception) {
-                Log.w("MarketData", "Wallex API fallback attempt: ${e.message}")
-            }
 
-            // 3. TERTIARY FALLBACK: COINGECKO PUBLIC API
-            try {
-                val geckoId = when (asset) {
-                    "BTC" -> "bitcoin"
-                    "ETH" -> "ethereum"
-                    "SOL" -> "solana"
-                    "TON" -> "the-open-network"
-                    "DOGE" -> "dogecoin"
-                    else -> "bitcoin"
+                // 2. WALLEX + TwelveData FALLBACK in AUTO mode
+                try {
+                    val request = Request.Builder()
+                        .url("https://api.wallex.ir/v1/markets")
+                        .header("User-Agent", "Mozilla/5.0 (Android; Mobile)")
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val symbols = JSONObject(response.body?.string() ?: "{}")
+                                .optJSONObject("result")?.optJSONObject("symbols")
+                            if (symbols != null) {
+                                val usdtObj = symbols.optJSONObject("USDTTMN")?.optJSONObject("stats")
+                                val usdtToman = usdtObj?.optString("lastPrice")?.toDoubleOrNull() ?: 0.0
+                                val usdtChange = usdtObj?.optDouble("24h_ch", 0.0) ?: 0.0
+
+                                val updatedMarkets = mutableListOf<NobitexMarketItem>()
+                                val usdtPricesMap = mutableMapOf<String, Double>()
+                                if (usdtToman > 0.0) {
+                                    updatedMarkets.add(
+                                        NobitexMarketItem(
+                                            symbol = "USDT/IRT",
+                                            nameFa = "تتر (دلار)",
+                                            nameEn = "Tether",
+                                            priceUsdt = 1.0,
+                                            priceToman = usdtToman,
+                                            dayChange = usdtChange,
+                                            dayHighToman = usdtToman,
+                                            dayLowToman = usdtToman,
+                                            volume24h = 0.0
+                                        )
+                                    )
+                                }
+
+                                for (sym in watchlist.filter { it != "USDT/IRT" }) {
+                                    val (fa, en) = catalogMetadata(sym)
+                                    if (ohlcvRepo.isGoldSymbol(sym)) {
+                                        val td = ohlcvRepo.fetchGlobalSpotTicker("XAU/USD")
+                                        if (td != null && td.lastUsdt > 0.0) {
+                                            _missingTwelveDataKey.value = false
+                                            usdtPricesMap[sym] = td.lastUsdt
+                                            updatedMarkets.add(
+                                                NobitexMarketItem(
+                                                    symbol = sym,
+                                                    nameFa = fa,
+                                                    nameEn = en,
+                                                    priceUsdt = td.lastUsdt,
+                                                    priceToman = if (usdtToman > 0.0) td.lastUsdt * usdtToman else 0.0,
+                                                    dayChange = td.change24hPct,
+                                                    dayHighToman = if (usdtToman > 0.0) td.high24h * usdtToman else 0.0,
+                                                    dayLowToman = if (usdtToman > 0.0) td.low24h * usdtToman else 0.0,
+                                                    volume24h = td.volume24h
+                                                )
+                                            )
+                                        } else {
+                                            errors[sym] = td?.errorMessage ?: "داده اونس جهانی طلا دریافت نشد."
+                                        }
+                                        continue
+                                    }
+
+                                    val tmnStats = symbols.optJSONObject("${sym}TMN")?.optJSONObject("stats")
+                                    val usdtStats = symbols.optJSONObject("${sym}USDT")?.optJSONObject("stats")
+                                    val tmnPrice = tmnStats?.optString("lastPrice")?.toDoubleOrNull() ?: 0.0
+                                    var usdtPrice = usdtStats?.optString("lastPrice")?.toDoubleOrNull() ?: 0.0
+                                    if (usdtPrice <= 0.0 && tmnPrice > 0.0 && usdtToman > 0.0) {
+                                        usdtPrice = tmnPrice / usdtToman
+                                    }
+                                    val finalToman = if (tmnPrice > 0.0) tmnPrice else if (usdtToman > 0.0) usdtPrice * usdtToman else 0.0
+                                    val ch = usdtStats?.optDouble("24h_ch", 0.0) ?: tmnStats?.optDouble("24h_ch", 0.0) ?: 0.0
+                                    if (usdtPrice > 0.0) {
+                                        usdtPricesMap[sym] = usdtPrice
+                                        updatedMarkets.add(
+                                            NobitexMarketItem(
+                                                symbol = sym,
+                                                nameFa = fa,
+                                                nameEn = en,
+                                                priceUsdt = usdtPrice,
+                                                priceToman = finalToman,
+                                                dayChange = ch,
+                                                dayHighToman = finalToman,
+                                                dayLowToman = finalToman,
+                                                volume24h = 0.0
+                                            )
+                                        )
+                                    }
+                                }
+
+                                _symbolFeedErrors.value = errors
+                                if (updatedMarkets.isNotEmpty()) {
+                                    _nobitexMarkets.value = updatedMarkets
+                                    evaluateOpenTradesAgainstLivePrices(usdtPricesMap, usdtToman)
+                                    val timeLabel = timeFormat.format(Date(nowMs))
+                                    _dataFreshness.value = DataFreshnessState(
+                                        status = FreshnessStatus.LIVE,
+                                        lastUpdatedMs = nowMs,
+                                        lastUpdatedLabel = timeLabel,
+                                        source = "Wallex + Global Live"
+                                    )
+                                    val sel = updatedMarkets.find { it.symbol == asset }
+                                    if (sel != null) {
+                                        if (asset == "USDT/IRT") {
+                                            _price.value = formatAssetPrice(sel.priceToman, isToman = true)
+                                            _tomanPrice.value = _price.value
+                                        } else {
+                                            _price.value = formatAssetPrice(sel.priceUsdt, isToman = false)
+                                            _tomanPrice.value = if (sel.priceToman > 0.0) formatAssetPrice(sel.priceToman, isToman = true) else "--"
+                                        }
+                                        val sign = if (sel.dayChange >= 0) "+" else ""
+                                        _change.value = "$sign${String.format(Locale.US, "%.2f", sel.dayChange)}%"
+                                        _dataSource.value = "صرافی والکس + جهانی"
+                                        _serverPriority.value = "والکس + فید جهانی (زنده)"
+                                        _lastUpdated.value = timeLabel
+                                        _isLoadingPrice.value = false
+                                        updateLiveTickingCandle(if (asset == "USDT/IRT") sel.priceToman else sel.priceUsdt)
+                                        updateAdvisorSetupFromChecklist()
+                                        return@launch
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("MarketData", "Wallex fallback error: ${e.message}")
                 }
-                val geckoUrl = "https://api.coingecko.com/api/v3/simple/price?ids=$geckoId&vs_currencies=usd&include_24hr_change=true"
-                val request = Request.Builder()
-                    .url(geckoUrl)
-                    .header("User-Agent", "Mozilla/5.0")
-                    .build()
-                val response = client.newCall(request).execute()
 
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: ""
-                    val json = JSONObject(body)
-                    val assetObj = json.optJSONObject(geckoId)
-                    if (assetObj != null) {
-                        val priceUsd = assetObj.optDouble("usd", 0.0)
-                        val change24h = assetObj.optDouble("usd_24h_change", 0.0)
-                        if (priceUsd > 0) {
-                            val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                            _price.value = formatter.format(priceUsd)
-                            val usdtRate = _nobitexOrderBook.value?.lastTradePrice ?: 268755.0
-                            _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", priceUsd * usdtRate)
-                            val sign = if (change24h >= 0) "+" else ""
-                            _change.value = "$sign${String.format(Locale.US, "%.2f", change24h)}%"
-                            _dataSource.value = "COINGECKO (پشتیبان)"
-                            _serverPriority.value = "کوین‌گکو (پشتیبان نوبیتکس)"
-                            _lastUpdated.value = timeFormat.format(Date())
-                            _isLoadingPrice.value = false
-                            updateAdvisorSetupFromChecklist()
-                            return@launch
+                // 3. GLOBAL SPOT FALLBACK FOR ENTIRE WATCHLIST (AUTO mode when domestic APIs fail)
+                val globalMarkets = mutableListOf<NobitexMarketItem>()
+                val usdtPricesMap = mutableMapOf<String, Double>()
+                coroutineScope {
+                    watchlist.filter { it != "USDT/IRT" }.map { sym ->
+                        async { sym to ohlcvRepo.fetchGlobalSpotTicker(sym) }
+                    }.forEach { deferred ->
+                        val (sym, snap) = deferred.await()
+                        if (snap != null && snap.lastUsdt > 0.0) {
+                            val (fa, en) = catalogMetadata(sym)
+                            usdtPricesMap[sym] = snap.lastUsdt
+                            globalMarkets.add(
+                                NobitexMarketItem(
+                                    symbol = sym,
+                                    nameFa = fa,
+                                    nameEn = en,
+                                    priceUsdt = snap.lastUsdt,
+                                    priceToman = 0.0,
+                                    dayChange = snap.change24hPct,
+                                    dayHighToman = 0.0,
+                                    dayLowToman = 0.0,
+                                    volume24h = snap.volume24h
+                                )
+                            )
+                            errors.remove(sym)
+                        } else {
+                            errors[sym] = snap?.errorMessage ?: "داده زنده $sym دریافت نشد."
                         }
                     }
                 }
-            } catch (e: Exception) {
-                Log.w("MarketData", "CoinGecko API fallback: ${e.message}")
-            }
+                _symbolFeedErrors.value = errors
 
-            // 3. TERTIARY FALLBACK: BINANCE PUBLIC API
-            try {
-                val binanceSymbol = "${asset}USDT"
-                val url = "https://api.binance.com/api/v3/ticker/24hr?symbol=$binanceSymbol"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0")
-                    .build()
-                val response = client.newCall(request).execute()
-
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: ""
-                    val json = JSONObject(body)
-                    val lastPriceDouble = json.optDouble("lastPrice", 0.0)
-                    val priceChangePercent = json.optDouble("priceChangePercent", 0.0)
-
-                    if (lastPriceDouble > 0) {
-                        val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                        _price.value = formatter.format(lastPriceDouble)
-                        val usdtRate = _nobitexOrderBook.value?.lastTradePrice ?: 268755.0
-                        _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", lastPriceDouble * usdtRate)
-                        val sign = if (priceChangePercent >= 0) "+" else ""
-                        _change.value = "$sign${String.format(Locale.US, "%.2f", priceChangePercent)}%"
-                        _dataSource.value = "BINANCE (پشتیبان)"
-                        _serverPriority.value = "بایننس (پشتیبان)"
-                        _lastUpdated.value = timeFormat.format(Date())
-                        _isLoadingPrice.value = false
+                if (globalMarkets.isNotEmpty()) {
+                    _nobitexMarkets.value = globalMarkets
+                    evaluateOpenTradesAgainstLivePrices(usdtPricesMap, 0.0)
+                    val sel = globalMarkets.find { it.symbol == asset }
+                    val timeLabel = timeFormat.format(Date(nowMs))
+                    if (sel != null) {
+                        _price.value = formatAssetPrice(sel.priceUsdt, isToman = false)
+                        _tomanPrice.value = "-- (نرخ تتر آفلاین)"
+                        val sign = if (sel.dayChange >= 0) "+" else ""
+                        _change.value = "$sign${String.format(Locale.US, "%.2f", sel.dayChange)}%"
+                        _dataSource.value = "صرافی‌های جهانی"
+                        _serverPriority.value = "OKX / Binance / Bybit / KuCoin (24/7)"
+                        _lastUpdated.value = timeLabel
+                        _dataFreshness.value = DataFreshnessState(
+                            status = FreshnessStatus.LIVE,
+                            lastUpdatedMs = nowMs,
+                            lastUpdatedLabel = timeLabel,
+                            source = "Global Spot"
+                        )
+                        updateLiveTickingCandle(sel.priceUsdt)
                         updateAdvisorSetupFromChecklist()
+                        _isLoadingPrice.value = false
                         return@launch
                     }
                 }
-            } catch (e: Exception) {
-                Log.w("MarketData", "Binance API fallback: ${e.message}")
-            }
 
-            // 4. QUATERNARY: VERIFIED 2026 NOBITEX BASELINE
-            val defaultItem = _nobitexMarkets.value.find { it.symbol == asset }
-            if (defaultItem != null) {
-                if (asset == "USDT/IRT") {
-                    _price.value = String.format(Locale.US, "%,.0f تومان", defaultItem.priceToman)
-                    _tomanPrice.value = _price.value
-                } else {
-                    val formatter = NumberFormat.getCurrencyInstance(Locale.US)
-                    _price.value = formatter.format(defaultItem.priceUsdt)
-                    _tomanPrice.value = String.format(Locale.US, "%,.0f تومان", defaultItem.priceToman)
-                }
-                val sign = if (defaultItem.dayChange >= 0) "+" else ""
-                _change.value = "$sign${String.format(Locale.US, "%.2f", defaultItem.dayChange)}%"
-            } else {
-                _price.value = "268,755 تومان"
-                _tomanPrice.value = "268,755 تومان"
-                _change.value = "-0.14%"
+                // 4. HONEST OFFLINE / STALE STATE
+                val prevMs = _dataFreshness.value.lastUpdatedMs
+                _dataFreshness.value = _dataFreshness.value.copy(
+                    status = if (prevMs > 0L) FreshnessStatus.STALE else FreshnessStatus.OFFLINE,
+                    errorDetail = errors[asset] ?: "سرورهای نوبیتکس و صرافی‌های جهانی در دسترس نیستند"
+                )
+                _dataSource.value = if (prevMs > 0L) "آفلاین (داده‌های قبلی منقضی)" else "آفلاین (بدون اتصال)"
+                _serverPriority.value = "🔴 بدون اتصال به فید قیمت زنده"
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                _isLoadingPrice.value = false
             }
-            _dataSource.value = "نوبیتکس (ذخیره آفلاین)"
-            _serverPriority.value = "سرور نوبیتکس (پایگاه داده ۲۰۲۶)"
-            _lastUpdated.value = timeFormat.format(Date())
-            _isLoadingPrice.value = false
+        }
+    }
+
+    private suspend fun fetchStrictExchangeMarkets(
+        asset: String,
+        activeSource: ExchangeSource,
+        watchlist: List<String>,
+        nowMs: Long,
+        timeFormat: SimpleDateFormat
+    ) {
+        val errors = mutableMapOf<String, String>()
+        val updatedMarkets = mutableListOf<NobitexMarketItem>()
+        val usdtPricesMap = mutableMapOf<String, Double>()
+        var usdtTomanRate = 0.0
+
+        if (activeSource == ExchangeSource.NOBITEX) {
+            val (statsResp, connState) = nobitexRepo.getMarketStats()
+            _nobitexConnectionState.value = connState
+            _serverPriority.value = "منبع قفل‌شده: نوبیتکس (${connState.statusMessageFa})"
+
+            if (statsResp != null && !statsResp.stats.isNullOrEmpty()) {
+                val stats = statsResp.stats
+                val (usdtKeyUsed, usdtStats) = when {
+                    stats.containsKey("usdt-irt") -> "usdt-irt" to stats["usdt-irt"]
+                    else -> "usdt-rls" to stats["usdt-rls"]
+                }
+                usdtTomanRate = ohlcvRepo.normalizeNobitexMarketPrice(usdtStats?.latest?.toDoubleOrNull() ?: 0.0, usdtKeyUsed)
+                if (usdtTomanRate > 0.0) {
+                    val usdtCh = usdtStats?.dayChange?.toDoubleOrNull() ?: 0.0
+                    updatedMarkets.add(
+                        NobitexMarketItem(
+                            symbol = "USDT/IRT",
+                            nameFa = "تتر (دلار)",
+                            nameEn = "Tether",
+                            priceUsdt = 1.0,
+                            priceToman = usdtTomanRate,
+                            dayChange = usdtCh,
+                            dayHighToman = ohlcvRepo.normalizeNobitexMarketPrice(usdtStats?.dayHigh?.toDoubleOrNull() ?: 0.0, usdtKeyUsed).takeIf { it > 0.0 } ?: usdtTomanRate,
+                            dayLowToman = ohlcvRepo.normalizeNobitexMarketPrice(usdtStats?.dayLow?.toDoubleOrNull() ?: 0.0, usdtKeyUsed).takeIf { it > 0.0 } ?: usdtTomanRate,
+                            volume24h = usdtStats?.volumeSrc?.toDoubleOrNull() ?: 0.0
+                        )
+                    )
+                } else {
+                    errors["USDT/IRT"] = "نرخ USDT/IRT از نوبیتکس دریافت نشد."
+                }
+
+                for (sym in watchlist.filter { it != "USDT/IRT" }) {
+                    val (fa, en) = catalogMetadata(sym)
+                    if (ohlcvRepo.isGoldSymbol(sym)) {
+                        errors[sym] = "نماد اونس جهانی طلا (XAU/USD) در صرافی نوبیتکس پشتیبانی نمی‌شود."
+                        continue
+                    }
+                    val key = sym.lowercase()
+                    val (rlsKey, rlsObj) = if (stats.containsKey("$key-irt")) "$key-irt" to stats["$key-irt"] else "$key-rls" to stats["$key-rls"]
+                    val usdtObj = stats["$key-usdt"]
+                    val cryptoToman = ohlcvRepo.normalizeNobitexMarketPrice(rlsObj?.latest?.toDoubleOrNull() ?: 0.0, rlsKey)
+                    var cryptoUsdt = usdtObj?.latest?.toDoubleOrNull() ?: 0.0
+                    if (cryptoUsdt <= 0.0 && cryptoToman > 0.0 && usdtTomanRate > 0.0) cryptoUsdt = cryptoToman / usdtTomanRate
+                    val finalToman = if (cryptoToman > 0.0) cryptoToman else if (cryptoUsdt > 0.0 && usdtTomanRate > 0.0) cryptoUsdt * usdtTomanRate else 0.0
+
+                    if (cryptoUsdt > 0.0) {
+                        usdtPricesMap[sym] = cryptoUsdt
+                        updatedMarkets.add(
+                            NobitexMarketItem(
+                                symbol = sym,
+                                nameFa = fa,
+                                nameEn = en,
+                                priceUsdt = cryptoUsdt,
+                                priceToman = finalToman,
+                                dayChange = usdtObj?.dayChange?.toDoubleOrNull() ?: rlsObj?.dayChange?.toDoubleOrNull() ?: 0.0,
+                                dayHighToman = ohlcvRepo.normalizeNobitexMarketPrice(rlsObj?.dayHigh?.toDoubleOrNull() ?: 0.0, rlsKey).takeIf { it > 0.0 } ?: finalToman,
+                                dayLowToman = ohlcvRepo.normalizeNobitexMarketPrice(rlsObj?.dayLow?.toDoubleOrNull() ?: 0.0, rlsKey).takeIf { it > 0.0 } ?: finalToman,
+                                volume24h = usdtObj?.volumeSrc?.toDoubleOrNull() ?: rlsObj?.volumeSrc?.toDoubleOrNull() ?: 0.0
+                            )
+                        )
+                    } else {
+                        errors[sym] = "نماد $sym در بازارهای نوبیتکس یافت نشد یا غیرفعال است."
+                    }
+                }
+            } else {
+                watchlist.forEach { sym ->
+                    errors[sym] = "اتصال به صرافی انتخابی (نوبیتکس) برقرار نشد."
+                }
+            }
+        } else {
+            // Strict global exchange mode (BYBIT / OKX / KUCOIN / BINANCE / TWELVE_DATA)
+            _serverPriority.value = "منبع انتخابی: ${activeSource.labelFa}"
+            coroutineScope {
+                watchlist.map { sym ->
+                    async { sym to ohlcvRepo.fetchSpotTickerForSource(sym, activeSource) }
+                }.forEach { deferred ->
+                    val (sym, snap) = deferred.await()
+                    if (activeSource == ExchangeSource.TWELVE_DATA && snap?.isMissingApiKey == true) {
+                        _missingTwelveDataKey.value = true
+                    } else {
+                        _missingTwelveDataKey.value = false
+                    }
+                    if (snap != null && snap.lastUsdt > 0.0) {
+                        val (fa, en) = catalogMetadata(sym)
+                        usdtPricesMap[sym] = snap.lastUsdt
+                        updatedMarkets.add(
+                            NobitexMarketItem(
+                                symbol = sym,
+                                nameFa = fa,
+                                nameEn = en,
+                                priceUsdt = snap.lastUsdt,
+                                priceToman = 0.0,
+                                dayChange = snap.change24hPct,
+                                dayHighToman = 0.0,
+                                dayLowToman = 0.0,
+                                volume24h = snap.volume24h
+                            )
+                        )
+                    } else {
+                        errors[sym] = snap?.errorMessage
+                            ?: "نماد $sym در صرافی ${activeSource.labelFa} پشتیبانی نمی‌شود یا در دسترس نیست."
+                    }
+                }
+            }
+        }
+
+        _symbolFeedErrors.value = errors
+        _nobitexMarkets.value = updatedMarkets
+        if (updatedMarkets.isNotEmpty()) {
+            evaluateOpenTradesAgainstLivePrices(usdtPricesMap, usdtTomanRate)
+        }
+
+        val timeLabel = timeFormat.format(Date(nowMs))
+        val sel = updatedMarkets.find { it.symbol == asset }
+        if (sel != null) {
+            if (asset == "USDT/IRT") {
+                _price.value = formatAssetPrice(sel.priceToman, isToman = true)
+                _tomanPrice.value = _price.value
+            } else {
+                _price.value = formatAssetPrice(sel.priceUsdt, isToman = false)
+                _tomanPrice.value = if (sel.priceToman > 0.0) formatAssetPrice(sel.priceToman, isToman = true) else "--"
+            }
+            val sign = if (sel.dayChange >= 0) "+" else ""
+            _change.value = "$sign${String.format(Locale.US, "%.2f", sel.dayChange)}%"
+            _dataSource.value = activeSource.labelFa
+            _lastUpdated.value = timeLabel
+            _dataFreshness.value = DataFreshnessState(
+                status = FreshnessStatus.LIVE,
+                lastUpdatedMs = nowMs,
+                lastUpdatedLabel = timeLabel,
+                source = activeSource.labelFa
+            )
+            updateLiveTickingCandle(if (asset == "USDT/IRT") sel.priceToman else sel.priceUsdt)
             updateAdvisorSetupFromChecklist()
+        } else {
+            _price.value = "--"
+            _tomanPrice.value = "--"
+            _change.value = "--"
+            val errMsg = errors[asset] ?: "داده‌ای برای $asset از ${activeSource.labelFa} دریافت نشد."
+            _dataSource.value = "${activeSource.labelFa} (ناموجود)"
+            _dataFreshness.value = DataFreshnessState(
+                status = FreshnessStatus.OFFLINE,
+                lastUpdatedMs = 0L,
+                lastUpdatedLabel = "--",
+                source = activeSource.labelFa,
+                errorDetail = errMsg
+            )
+        }
+        if (activeSource == ExchangeSource.NOBITEX) {
+            fetchNobitexData()
         }
     }
 
     /**
-     * Fetches live market stats and order book depth from Nobitex servers for the selected asset.
-     * Automatically converts Rials to Tomans (1 Toman = 10 Rials).
+     * Fetches live Order Book depth from Nobitex without synthesizing fake levels or fallback numbers.
      */
     fun fetchNobitexData() {
         viewModelScope.launch(Dispatchers.IO) {
             _isLoadingNobitex.value = true
-            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
             val currentAsset = _selectedAsset.value
             val obSymbol = when (currentAsset) {
-                "BTC" -> "BTCIRT"
-                "ETH" -> "ETHIRT"
-                "SOL" -> "SOLIRT"
-                "TON" -> "TONIRT"
-                "DOGE" -> "DOGEIRT"
-                else -> "USDTIRT"
+                "USDT/IRT" -> "USDTIRT"
+                else -> "${currentAsset}IRT"
             }
 
-            // Primary: Nobitex OrderBook via Retrofit (apidocs.nobitex.ir)
             val (obResp, connState) = nobitexRepo.getOrderBook(obSymbol)
             _nobitexConnectionState.value = connState
 
             if (obResp != null && obResp.status == "ok") {
                 val rawBids = obResp.bids ?: emptyList()
                 val rawAsks = obResp.asks ?: emptyList()
-                val bidsList = mutableListOf<OrderBookEntry>()
-                val asksList = mutableListOf<OrderBookEntry>()
 
-                val parsedBids = mutableListOf<Pair<Double, Double>>()
-                for (item in rawBids.take(8)) {
-                    val rawP = item.getOrNull(0)?.toDoubleOrNull() ?: 0.0
+                val marketRefToman = _nobitexMarkets.value.find { it.symbol == currentAsset }?.priceToman ?: 0.0
+                val normalizeObPrice: (Double) -> Double = { raw ->
+                    when {
+                        raw <= 0.0 -> 0.0
+                        marketRefToman > 0.0 -> {
+                            val ratio = raw / marketRefToman
+                            when {
+                                ratio in 5.0..15.0 -> raw / 10.0
+                                ratio in 0.2..5.0 -> raw
+                                else -> raw / 10.0
+                            }
+                        }
+                        else -> raw / 10.0
+                    }
+                }
+
+                val parsedBids = rawBids.take(8).mapNotNull { item ->
+                    val p = normalizeObPrice(item.getOrNull(0)?.toDoubleOrNull() ?: 0.0)
                     val vol = item.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-                    val p = if (rawP > 500000.0) rawP / 10.0 else rawP
-                    if (p > 0) parsedBids.add(p to vol)
+                    if (p > 0.0) p to vol else null
                 }
-
-                val parsedAsks = mutableListOf<Pair<Double, Double>>()
-                for (item in rawAsks.take(8)) {
-                    val rawP = item.getOrNull(0)?.toDoubleOrNull() ?: 0.0
+                val parsedAsks = rawAsks.take(8).mapNotNull { item ->
+                    val p = normalizeObPrice(item.getOrNull(0)?.toDoubleOrNull() ?: 0.0)
                     val vol = item.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-                    val p = if (rawP > 500000.0) rawP / 10.0 else rawP
-                    if (p > 0) parsedAsks.add(p to vol)
+                    if (p > 0.0) p to vol else null
                 }
 
-                val maxVol = maxOf(
-                    parsedBids.maxOfOrNull { it.second } ?: 1.0,
-                    parsedAsks.maxOfOrNull { it.second } ?: 1.0,
-                    1.0
-                )
-                parsedBids.forEach { (p, vol) ->
-                    bidsList.add(OrderBookEntry(price = p, volume = vol, depthPercent = (vol / maxVol).toFloat().coerceIn(0.15f, 1f)))
-                }
-                parsedAsks.forEach { (p, vol) ->
-                    asksList.add(OrderBookEntry(price = p, volume = vol, depthPercent = (vol / maxVol).toFloat().coerceIn(0.15f, 1f)))
-                }
-
-                if (bidsList.isNotEmpty() && asksList.isNotEmpty()) {
+                if (parsedBids.isNotEmpty() && parsedAsks.isNotEmpty()) {
+                    val maxVol = maxOf(
+                        parsedBids.maxOfOrNull { it.second } ?: 1.0,
+                        parsedAsks.maxOfOrNull { it.second } ?: 1.0,
+                        1.0
+                    )
+                    val bidsList = parsedBids.map { (p, v) ->
+                        OrderBookEntry(p, v, (v / maxVol).toFloat().coerceIn(0.15f, 1f))
+                    }
+                    val asksList = parsedAsks.map { (p, v) ->
+                        OrderBookEntry(p, v, (v / maxVol).toFloat().coerceIn(0.15f, 1f))
+                    }
                     val bestBid = bidsList.first().price
                     val bestAsk = asksList.first().price
                     val mid = (bestBid + bestAsk) / 2.0
                     val marketItem = _nobitexMarkets.value.find { it.symbol == currentAsset }
-                    val dayChange = marketItem?.dayChange ?: 0.0
-                    val dayHigh = marketItem?.dayHighToman ?: (mid * 1.01)
-                    val dayLow = marketItem?.dayLowToman ?: (mid * 0.99)
-                    val vol24h = marketItem?.volume24h ?: 1000.0
 
-                    val resultBook = NobitexOrderBook(
+                    _nobitexOrderBook.value = NobitexOrderBook(
                         symbol = if (currentAsset == "USDT/IRT") "USDT/IRT" else "$currentAsset/IRT",
                         lastTradePrice = mid,
                         bestBid = bestBid,
                         bestAsk = bestAsk,
-                        spread = kotlin.math.abs(bestAsk - bestBid),
-                        dayChangePercent = dayChange,
-                        dayHigh = dayHigh,
-                        dayLow = dayLow,
-                        volume24h = vol24h,
+                        spread = abs(bestAsk - bestBid),
+                        dayChangePercent = marketItem?.dayChange ?: 0.0,
+                        dayHigh = marketItem?.dayHighToman ?: mid,
+                        dayLow = marketItem?.dayLowToman ?: mid,
+                        volume24h = marketItem?.volume24h ?: 0.0,
                         bids = bidsList,
                         asks = asksList,
                         lastUpdated = connState.lastUpdatedTime.ifEmpty { "هم‌اکنون" }
                     )
-                    _nobitexOrderBook.value = resultBook
-
-                    if (_selectedAsset.value == "USDT/IRT") {
-                        val sign = if (dayChange >= 0) "+" else ""
-                        _price.value = String.format(Locale.US, "%,.0f تومان", mid)
-                        _tomanPrice.value = _price.value
-                        _change.value = "$sign${String.format(Locale.US, "%.2f", dayChange)}%"
-                        _dataSource.value = if (connState.isLive) "نوبیتکس زنده (Retrofit)" else "نوبیتکس (آخرین دریافت معتبر)"
-                        _lastUpdated.value = connState.lastUpdatedTime
-                        _isLoadingPrice.value = false
-                        updateAdvisorSetupFromChecklist()
-                    }
-
                     _isLoadingNobitex.value = false
                     return@launch
                 }
             }
 
-            try {
-                var lastTradePrice = 0.0
-                var bestBid = 0.0
-                var bestAsk = 0.0
-                var dayChange = -0.14
-                var dayHigh = 271200.0
-                var dayLow = 267900.0
-                var volume24h = 1573319.0
-                val bidsList = mutableListOf<OrderBookEntry>()
-                val asksList = mutableListOf<OrderBookEntry>()
-
-                // 1. Query Nobitex public stats
-                val statsUrls = listOf(
-                    "https://api.nobitex.ir/market/stats",
-                    "https://apiv2.nobitex.ir/market/stats"
-                )
-
-                for (url in statsUrls) {
-                    try {
-                        val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                        val response = client.newCall(request).execute()
-                        if (response.isSuccessful) {
-                            val body = response.body?.string() ?: ""
-                            val json = JSONObject(body)
-                            val stats = json.optJSONObject("stats")
-                            if (stats != null) {
-                                val targetKey = when (currentAsset) {
-                                    "BTC" -> "btc-rls"
-                                    "ETH" -> "eth-rls"
-                                    "SOL" -> "sol-rls"
-                                    "TON" -> "ton-rls"
-                                    "DOGE" -> "doge-rls"
-                                    else -> "usdt-rls"
-                                }
-                                val altKey = when (currentAsset) {
-                                    "BTC" -> "btc-irt"
-                                    "ETH" -> "eth-irt"
-                                    "SOL" -> "sol-irt"
-                                    "TON" -> "ton-irt"
-                                    "DOGE" -> "doge-irt"
-                                    else -> "usdt-irt"
-                                }
-                                val pairObj = stats.optJSONObject(targetKey) ?: stats.optJSONObject(altKey)
-                                if (pairObj != null) {
-                                    val rawLatest = pairObj.optString("latest").toDoubleOrNull() ?: 0.0
-                                    val rawBestBuy = pairObj.optString("bestBuy").toDoubleOrNull() ?: 0.0
-                                    val rawBestSell = pairObj.optString("bestSell").toDoubleOrNull() ?: 0.0
-                                    val rawDayHigh = pairObj.optString("dayHigh").toDoubleOrNull() ?: 0.0
-                                    val rawDayLow = pairObj.optString("dayLow").toDoubleOrNull() ?: 0.0
-
-                                    // Convert Rials to Tomans: Rials / 10
-                                    lastTradePrice = if (rawLatest > 500000.0) rawLatest / 10.0 else rawLatest
-                                    bestBid = if (rawBestBuy > 500000.0) rawBestBuy / 10.0 else rawBestBuy
-                                    bestAsk = if (rawBestSell > 500000.0) rawBestSell / 10.0 else rawBestSell
-                                    dayHigh = if (rawDayHigh > 500000.0) rawDayHigh / 10.0 else rawDayHigh
-                                    dayLow = if (rawDayLow > 500000.0) rawDayLow / 10.0 else rawDayLow
-
-                                    dayChange = pairObj.optString("dayChange").toDoubleOrNull() ?: dayChange
-                                    volume24h = pairObj.optString("volumeSrc").toDoubleOrNull() ?: volume24h
-
-                                    if (lastTradePrice > 1000.0) {
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w("MarketData", "Error fetching stats from $url: ${e.message}")
-                    }
-                }
-
-                if (lastTradePrice <= 0.0) {
-                    lastTradePrice = when (currentAsset) {
-                        "BTC" -> 21876657000.0
-                        "ETH" -> 645012000.0
-                        "SOL" -> 27883331.0
-                        "TON" -> 1397526.0
-                        "DOGE" -> 48375.0
-                        else -> 268755.0
-                    }
-                }
-                if (bestBid <= 0.0) bestBid = lastTradePrice * 0.9995
-                if (bestAsk <= 0.0) bestAsk = lastTradePrice * 1.0005
-
-                // 2. Query orderbook for the selected asset
-                val obSymbol = when (currentAsset) {
-                    "BTC" -> "BTCIRT"
-                    "ETH" -> "ETHIRT"
-                    "SOL" -> "SOLIRT"
-                    "TON" -> "TONIRT"
-                    "DOGE" -> "DOGEIRT"
-                    else -> "USDTIRT"
-                }
-                val obUrls = listOf(
-                    "https://api.nobitex.ir/v2/orderbook/$obSymbol",
-                    "https://apiv2.nobitex.ir/v2/orderbook/$obSymbol"
-                )
-                for (obUrl in obUrls) {
-                    try {
-                        val obReq = Request.Builder().url(obUrl).header("User-Agent", "Mozilla/5.0").build()
-                        val obResp = client.newCall(obReq).execute()
-                        if (obResp.isSuccessful) {
-                            val body = obResp.body?.string() ?: ""
-                            val json = JSONObject(body)
-                            if (json.optString("status") == "ok") {
-                                val bidsArray = json.optJSONArray("bids")
-                                val asksArray = json.optJSONArray("asks")
-                                if (bidsArray != null && asksArray != null) {
-                                    val parsedBids = mutableListOf<Pair<Double, Double>>()
-                                    for (i in 0 until minOf(bidsArray.length(), 6)) {
-                                        val item = bidsArray.getJSONArray(i)
-                                        val rawP = item.optString(0).toDoubleOrNull() ?: 0.0
-                                        val vol = item.optString(1).toDoubleOrNull() ?: 0.0
-                                        val p = if (rawP > 500000.0) rawP / 10.0 else rawP
-                                        if (p > 0) parsedBids.add(p to vol)
-                                    }
-                                    val parsedAsks = mutableListOf<Pair<Double, Double>>()
-                                    for (i in 0 until minOf(asksArray.length(), 6)) {
-                                        val item = asksArray.getJSONArray(i)
-                                        val rawP = item.optString(0).toDoubleOrNull() ?: 0.0
-                                        val vol = item.optString(1).toDoubleOrNull() ?: 0.0
-                                        val p = if (rawP > 500000.0) rawP / 10.0 else rawP
-                                        if (p > 0) parsedAsks.add(p to vol)
-                                    }
-                                    val maxVol = maxOf(
-                                        parsedBids.maxOfOrNull { it.second } ?: 1.0,
-                                        parsedAsks.maxOfOrNull { it.second } ?: 1.0,
-                                        1.0
-                                    )
-                                    parsedBids.forEach { (p, vol) ->
-                                        bidsList.add(OrderBookEntry(price = p, volume = vol, depthPercent = (vol / maxVol).toFloat().coerceIn(0.15f, 1f)))
-                                    }
-                                    parsedAsks.forEach { (p, vol) ->
-                                        asksList.add(OrderBookEntry(price = p, volume = vol, depthPercent = (vol / maxVol).toFloat().coerceIn(0.15f, 1f)))
-                                    }
-                                    if (bidsList.isNotEmpty() && asksList.isNotEmpty()) {
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w("MarketData", "Order book fetch error: ${e.message}")
-                    }
-                }
-
-                if (bidsList.isNotEmpty() && asksList.isNotEmpty()) {
-                    val spread = (bestAsk - bestBid).coerceAtLeast(0.0)
-                    val resultBook = NobitexOrderBook(
-                        symbol = currentAsset,
-                        lastTradePrice = lastTradePrice,
-                        bestBid = bestBid,
-                        bestAsk = bestAsk,
-                        spread = spread,
-                        dayChangePercent = dayChange,
-                        dayHigh = dayHigh,
-                        dayLow = dayLow,
-                        volume24h = volume24h,
-                        bids = bidsList,
-                        asks = asksList,
-                        lastUpdated = timeFormat.format(Date())
-                    )
-                    _nobitexOrderBook.value = resultBook
-                }
-
-                if (_selectedAsset.value == "USDT/IRT" && lastTradePrice > 0) {
-                    val sign = if (dayChange >= 0) "+" else ""
-                    _price.value = String.format(Locale.US, "%,.0f تومان", lastTradePrice)
-                    _tomanPrice.value = _price.value
-                    _change.value = "$sign${String.format(Locale.US, "%.2f", dayChange)}%"
-                    _dataSource.value = "نوبیتکس زنده (Nobitex Primary)"
-                    _lastUpdated.value = timeFormat.format(Date())
-                    _isLoadingPrice.value = false
-                    updateAdvisorSetupFromChecklist()
-                }
-
-                _isLoadingNobitex.value = false
-                return@launch
-            } catch (e: Exception) {
-                Log.w("MarketData", "Nobitex total fetch failure: ${e.message}")
-            }
-
-            // Honest offline/error handling: Do NOT invent fake orderbooks or prices
             _isLoadingNobitex.value = false
-            _nobitexConnectionState.value = NobitexConnectionState(
-                status = NobitexStatusType.ERROR_CONNECTING,
-                lastUpdatedTime = "خطا در اتصال",
-                lastUpdatedDate = "",
-                isLive = false,
-                endpointUsed = "apiv2.nobitex.ir",
-                statusMessageFa = "🔴 خطا در دریافت داده از سرور نوبیتکس"
-            )
         }
-    }
-
-    /**
-     * Executes the AI Strategy Audit with multi-step prompt and 429 quota handling.
-     * AI Strategy Audit: Direct client-side API key usage has been disabled for data security.
-     * Architectural plan calls for routing requests through a lightweight backend proxy or Firebase AI Logic.
-     */
-    fun runAiStrategyAudit() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _aiAnalysisState.value = AiAnalysisState.Loading
-            kotlinx.coroutines.delay(300L)
-            _aiAnalysisState.value = AiAnalysisState.Error(
-                "به منظور حفظ امنیت کلید API، ارسال مستقیم از داخل کلاینت غیرفعال شده است. اتصال به موتور هوش مصنوعی نیازمند واسط سرور امن یا Firebase AI Logic است."
-            )
-        }
-    }
-
-    fun dismissAiAnalysis() {
-        _aiAnalysisState.value = AiAnalysisState.Idle
     }
 }

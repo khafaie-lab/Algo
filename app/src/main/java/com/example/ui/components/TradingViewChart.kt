@@ -40,6 +40,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import com.example.network.ExchangeSource
 import com.example.ui.theme.*
 import java.util.Locale
 
@@ -78,34 +79,34 @@ fun computeRsi(candles: List<Candle>, period: Int = 14): List<Float> {
     if (candles.size <= period) return List(candles.size) { 50f }
     val rsi = ArrayList<Float>(candles.size)
     for (i in 0 until period) rsi.add(50f)
-    var avgGain = 0f
-    var avgLoss = 0f
+    var avgGain = 0.0
+    var avgLoss = 0.0
     for (i in 1..period) {
         val diff = candles[i].close - candles[i - 1].close
-        if (diff > 0) avgGain += diff else avgLoss += -diff
+        if (diff > 0.0) avgGain += diff else avgLoss += -diff
     }
     avgGain /= period
     avgLoss /= period
 
-    val initRs = if (avgLoss == 0f) 100f else avgGain / avgLoss
-    rsi.add((100f - (100f / (1f + initRs))).coerceIn(0f, 100f))
+    val initRs = if (avgLoss == 0.0) 100.0 else avgGain / avgLoss
+    rsi.add((100.0 - (100.0 / (1.0 + initRs))).toFloat().coerceIn(0f, 100f))
 
     for (i in (period + 1) until candles.size) {
         val diff = candles[i].close - candles[i - 1].close
-        val gain = if (diff > 0) diff else 0f
-        val loss = if (diff < 0) -diff else 0f
+        val gain = if (diff > 0.0) diff else 0.0
+        val loss = if (diff < 0.0) -diff else 0.0
         avgGain = (avgGain * (period - 1) + gain) / period
         avgLoss = (avgLoss * (period - 1) + loss) / period
-        val currentRs = if (avgLoss == 0f) 100f else avgGain / avgLoss
-        rsi.add((100f - (100f / (1f + currentRs))).coerceIn(0f, 100f))
+        val currentRs = if (avgLoss == 0.0) 100.0 else avgGain / avgLoss
+        rsi.add((100.0 - (100.0 / (1.0 + currentRs))).toFloat().coerceIn(0f, 100f))
     }
     return rsi
 }
 
 /**
  * Dual-Engine TradingView Chart Card (IBKR Institutional Style).
- * Engine A: Binance TradingView Cloud Feed (Streamed directly via TradingView CDN, bypassing regional IP filtering)
- * Engine B: Quant / Nobitex Engine (Standalone Lightweight Charts with SL/TP overlays and Toman conversion)
+ * Engine A: TradingView Cloud Feed (Streamed directly via TradingView CDN, synced with ExchangeSource / OANDA Gold)
+ * Engine B: Quant / Selected Exchange Engine (Standalone Lightweight Charts with OHLCV from pinned exchange)
  */
 @Composable
 fun TradingViewLiveChartCard(
@@ -121,6 +122,8 @@ fun TradingViewLiveChartCard(
     showVolume: Boolean,
     isFa: Boolean,
     chartEngineMode: String = "BINANCE_TV_CLOUD",
+    selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
+    activeFeedError: String? = null,
     onToggleChartEngine: (String) -> Unit = {},
     activeOpportunity: ScannerOpportunity? = null,
     isExternalFullscreen: Boolean = false,
@@ -138,8 +141,22 @@ fun TradingViewLiveChartCard(
     var isInternalFullscreen by remember { mutableStateOf(false) }
     val isFullscreen = isInternalFullscreen || isExternalFullscreen
 
-    // Auto default to Quant Local for USDT/IRT since it is a domestic Toman pair
+    // Only USDT/IRT lacks a TradingView global cloud symbol; every other asset supports Cloud & Quant switching.
     val effectiveEngineMode = if (asset == "USDT/IRT") "QUANT_LOCAL" else chartEngineMode
+    var tvReloadNonce by remember { mutableIntStateOf(0) }
+    var irtCloudNotice by remember(asset) { mutableStateOf(false) }
+
+    val isGoldAsset = asset.contains("XAU", ignoreCase = true) || asset.equals("PAXG", ignoreCase = true)
+    val defaultGoldTvSymbol = remember(selectedExchangeSource) {
+        when (selectedExchangeSource) {
+            ExchangeSource.OKX -> "OKX:XAUTUSDT"
+            ExchangeSource.BYBIT -> "BYBIT:XAUTUSDT"
+            ExchangeSource.KUCOIN -> "KUCOIN:PAXGUSDT"
+            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA -> "OANDA:XAUUSD"
+            else -> "BINANCE:PAXGUSDT"
+        }
+    }
+    var selectedGoldTvSymbol by remember(selectedExchangeSource) { mutableStateOf(defaultGoldTvSymbol) }
 
     FrostedGlassCard(
         modifier = Modifier.fillMaxWidth(),
@@ -159,11 +176,19 @@ fun TradingViewLiveChartCard(
                 Box(
                     modifier = Modifier
                         .weight(1f)
+                        .minimumInteractiveComponentSize()
                         .testTag("engine_toggle_binance")
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (effectiveEngineMode == "BINANCE_TV_CLOUD") IbkrBid.copy(alpha = 0.25f) else Color.Transparent)
-                        .clickable { onToggleChartEngine("BINANCE_TV_CLOUD") }
-                        .padding(vertical = 5.dp),
+                        .clickable {
+                            if (asset == "USDT/IRT") {
+                                irtCloudNotice = !irtCloudNotice
+                            } else {
+                                onToggleChartEngine("BINANCE_TV_CLOUD")
+                                tvReloadNonce++
+                            }
+                        }
+                        .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -189,11 +214,15 @@ fun TradingViewLiveChartCard(
                 Box(
                     modifier = Modifier
                         .weight(1f)
+                        .minimumInteractiveComponentSize()
                         .testTag("engine_toggle_quant")
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (effectiveEngineMode == "QUANT_LOCAL") IbkrBid.copy(alpha = 0.25f) else Color.Transparent)
-                        .clickable { onToggleChartEngine("QUANT_LOCAL") }
-                        .padding(vertical = 5.dp),
+                        .clickable {
+                            irtCloudNotice = false
+                            onToggleChartEngine("QUANT_LOCAL")
+                        }
+                        .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -217,6 +246,26 @@ fun TradingViewLiveChartCard(
                 }
             }
 
+            if (irtCloudNotice && asset == "USDT/IRT") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("irt_cloud_notice")
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Amber400.copy(alpha = 0.14f))
+                        .border(1.dp, Amber400.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = if (isFa) "نماد تومانی USDT/IRT منحصراً روی موتور کوانت نوبیتکس رسم می‌شود؛ برای نمای TradingView ابری، طلا (XAU/USD) یا بیت‌کوین را انتخاب کنید."
+                        else "USDT/IRT is only plotted on the local Nobitex Quant engine. Select XAU/USD or BTC for TradingView Cloud.",
+                        color = Amber400,
+                        fontSize = 10.5.sp,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                }
+            }
+
             // Row 2: Symbol Info & Timeframe Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -235,26 +284,35 @@ fun TradingViewLiveChartCard(
                     }
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val pairHeader = when {
+                                asset.contains("IRT") -> "USDT/IRT"
+                                asset.contains("XAU", ignoreCase = true) -> "XAU/USD"
+                                else -> "$asset/USDT"
+                            }
                             Text(
-                                if (asset.contains("IRT")) "USDT/IRT" else "$asset/USDT",
+                                pairHeader,
                                 color = IbkrTextPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                if (effectiveEngineMode == "BINANCE_TV_CLOUD") "BINANCE" else "NOBITEX",
+                                if (effectiveEngineMode == "BINANCE_TV_CLOUD") {
+                                    if (isGoldAsset) selectedGoldTvSymbol else "${selectedExchangeSource.labelEn.uppercase()} TV"
+                                } else {
+                                    selectedExchangeSource.labelEn.uppercase()
+                                },
                                 color = IbkrBid,
-                                fontSize = 9.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
-                        if (tomanPrice.isNotEmpty()) {
+                        if (tomanPrice.isNotEmpty() && tomanPrice != "--") {
                             Text(
                                 text = tomanPrice,
                                 color = IbkrTextSecondary,
-                                fontSize = 9.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
@@ -271,7 +329,7 @@ fun TradingViewLiveChartCard(
                         .padding(2.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    listOf("1m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
+                    listOf("1m", "3m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
                         val isSelected = chartTimeframe.equals(tf, ignoreCase = true)
                         Box(
                             modifier = Modifier
@@ -315,6 +373,9 @@ fun TradingViewLiveChartCard(
                     }
                 } else {
                     Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -323,26 +384,45 @@ fun TradingViewLiveChartCard(
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(IbkrBidBg)
                                 .border(1.dp, IbkrBid.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                .clickable { tvReloadNonce++ }
                                 .padding(horizontal = 7.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "TRADINGVIEW CLOUD FEED",
+                                text = "TRADINGVIEW CLOUD ↻",
                                 fontSize = 9.sp,
                                 color = IbkrBid,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
+                        if (isGoldAsset) {
+                            listOf(
+                                "BINANCE:PAXGUSDT" to "PAXG (Binance)",
+                                "OKX:XAUTUSDT" to "XAUT (OKX)",
+                                "OANDA:XAUUSD" to "XAUUSD (FX)"
+                            ).forEach { (tvSym, label) ->
+                                val isSel = selectedGoldTvSymbol == tvSym
+                                TvToolChip(
+                                    label = label,
+                                    isEnabled = isSel,
+                                    activeColor = Amber400,
+                                    onToggle = {
+                                        selectedGoldTvSymbol = tvSym
+                                        tvReloadNonce++
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("fullscreen_chart_button")
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(IbkrSurface)
-                        .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
+                        .border(1.dp, IbkrBorder, RoundedCornerShape(8.dp))
                         .clickable {
                             isInternalFullscreen = true
                             onOpenFullscreen()
@@ -351,9 +431,9 @@ fun TradingViewLiveChartCard(
                 ) {
                     Icon(
                         Icons.Filled.Fullscreen,
-                        contentDescription = "Fullscreen",
+                        contentDescription = if (isFa) "تمام صفحه" else "Fullscreen Chart",
                         tint = IbkrTextPrimary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -379,6 +459,9 @@ fun TradingViewLiveChartCard(
                         TradingViewBinanceCloudWebView(
                             asset = asset,
                             timeframe = chartTimeframe,
+                            selectedExchangeSource = selectedExchangeSource,
+                            tvSymbolOverride = if (isGoldAsset) selectedGoldTvSymbol else null,
+                            reloadNonce = tvReloadNonce,
                             isFa = isFa,
                             onSwitchToQuant = { onToggleChartEngine("QUANT_LOCAL") },
                             modifier = Modifier.fillMaxSize()
@@ -415,17 +498,18 @@ fun TradingViewLiveChartCard(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(IbkrCanvas.copy(alpha = 0.85f)),
+                                    .background(IbkrCanvas.copy(alpha = 0.85f))
+                                    .padding(16.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(Icons.Filled.SignalWifiOff, contentDescription = null, tint = IbkrTextSecondary, modifier = Modifier.size(24.dp))
+                                    Icon(Icons.Filled.SignalWifiOff, contentDescription = null, tint = IbkrRed, modifier = Modifier.size(24.dp))
                                     Text(
-                                        if (isFa) "داده‌های کندل‌استیک در دسترس نیست" else "No candle data available",
-                                        color = IbkrTextSecondary,
+                                        activeFeedError ?: if (isFa) "داده‌های کندل‌استیک در دسترس نیست" else "No candle data available",
+                                        color = if (activeFeedError != null) IbkrRed else IbkrTextSecondary,
                                         fontSize = 11.sp,
                                         fontFamily = VazirmatnFontFamily
                                     )
@@ -455,6 +539,7 @@ fun TradingViewLiveChartCard(
             isLoading = isLoading,
             chartEngineMode = effectiveEngineMode,
             chartTimeframe = chartTimeframe,
+            selectedExchangeSource = selectedExchangeSource,
             showEma = showEma,
             showVolume = showVolume,
             isFa = isFa,
@@ -470,9 +555,32 @@ fun TradingViewLiveChartCard(
     }
 }
 
-private fun buildTradingViewEmbedUrl(asset: String, timeframe: String, isDark: Boolean): String {
+private fun buildTradingViewEmbedUrl(
+    asset: String,
+    timeframe: String,
+    isDark: Boolean,
+    selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
+    tvSymbolOverride: String? = null
+): String {
     val cleanSym = asset.replace("/", "").replace("IRT", "").replace("-", "").uppercase().trim()
-    val binanceSym = if (cleanSym == "USDT" || cleanSym.isEmpty()) "BINANCE:BTCUSDT" else "BINANCE:${cleanSym}USDT"
+    val exchangePrefix = when (selectedExchangeSource) {
+        ExchangeSource.BYBIT -> "BYBIT"
+        ExchangeSource.OKX -> "OKX"
+        ExchangeSource.KUCOIN -> "KUCOIN"
+        else -> "BINANCE"
+    }
+    val tvSymbol = tvSymbolOverride ?: when {
+        asset.contains("XAU", ignoreCase = true) || cleanSym == "XAUUSD" || cleanSym == "GOLD" -> when (selectedExchangeSource) {
+            ExchangeSource.OKX -> "OKX:XAUTUSDT"
+            ExchangeSource.BYBIT -> "BYBIT:XAUTUSDT"
+            ExchangeSource.KUCOIN -> "KUCOIN:PAXGUSDT"
+            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA -> "OANDA:XAUUSD"
+            else -> "BINANCE:PAXGUSDT"
+        }
+        cleanSym == "PAXG" -> "BINANCE:PAXGUSDT"
+        cleanSym == "USDT" || cleanSym.isEmpty() -> "$exchangePrefix:BTCUSDT"
+        else -> "$exchangePrefix:${cleanSym}USDT"
+    }
     val tvInterval = when (timeframe.lowercase().trim()) {
         "1m" -> "1"
         "3m" -> "3"
@@ -490,7 +598,7 @@ private fun buildTradingViewEmbedUrl(asset: String, timeframe: String, isDark: B
     val toolbarHex = if (isDark) "0A0D14" else "FFFFFF"
     return "https://s.tradingview.com/widgetembed/" +
         "?frameElementId=tradingview_mobile" +
-        "&symbol=${Uri.encode(binanceSym)}" +
+        "&symbol=${Uri.encode(tvSymbol)}" +
         "&interval=${Uri.encode(tvInterval)}" +
         "&hidesidetoolbar=0" +
         "&hidetoptoolbar=0" +
@@ -506,33 +614,47 @@ private fun buildTradingViewEmbedUrl(asset: String, timeframe: String, isDark: B
 }
 
 /**
- * Direct TradingView Cloud Embed for Binance Pairs.
- * Loads https://s.tradingview.com/widgetembed/ directly to avoid file:// cross-origin / iframe blocks.
+ * Direct TradingView Cloud Embed synced with ExchangeSource / 24/7 Gold (PAXG/XAUT).
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TradingViewBinanceCloudWebView(
     asset: String,
     timeframe: String,
+    selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
+    tvSymbolOverride: String? = null,
+    reloadNonce: Int = 0,
     isFa: Boolean = true,
     onSwitchToQuant: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = ThemeState.current.isDark
-    val targetUrl = remember(asset, timeframe, isDark) { buildTradingViewEmbedUrl(asset, timeframe, isDark) }
+    val targetUrl = remember(asset, timeframe, isDark, selectedExchangeSource, tvSymbolOverride) {
+        buildTradingViewEmbedUrl(asset, timeframe, isDark, selectedExchangeSource, tvSymbolOverride)
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedUrl by remember { mutableStateOf("") }
     var isLoadingPage by remember { mutableStateOf(true) }
     var hasLoadError by remember { mutableStateOf(false) }
     var reloadKey by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(targetUrl, reloadKey) {
+    LaunchedEffect(targetUrl, reloadKey, reloadNonce) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (lastLoadedUrl != targetUrl || hasLoadError) {
+        if (lastLoadedUrl != targetUrl || hasLoadError || reloadNonce > 0) {
             hasLoadError = false
             isLoadingPage = true
             lastLoadedUrl = targetUrl
             wv.loadUrl(targetUrl)
+        }
+    }
+
+    LaunchedEffect(isLoadingPage, targetUrl, reloadKey, reloadNonce) {
+        if (isLoadingPage) {
+            kotlinx.coroutines.delay(10_000L)
+            if (isLoadingPage) {
+                isLoadingPage = false
+                hasLoadError = true
+            }
         }
     }
 
@@ -545,7 +667,6 @@ fun TradingViewBinanceCloudWebView(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
-                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.databaseEnabled = true
@@ -645,6 +766,18 @@ fun TradingViewBinanceCloudWebView(
                         fontSize = 11.sp,
                         fontFamily = VazirmatnFontFamily
                     )
+                    OutlinedButton(
+                        onClick = onSwitchToQuant,
+                        shape = RoundedCornerShape(6.dp),
+                        border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(IbkrBorder))
+                    ) {
+                        Text(
+                            if (isFa) "تغییر سریع به موتور کوانت" else "Switch to Quant Engine",
+                            fontSize = 11.sp,
+                            color = IbkrTextPrimary,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
                 }
             }
         }
@@ -705,11 +838,11 @@ fun TradingViewWebView(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isPageLoaded by remember { mutableStateOf(false) }
 
-    fun fmtPrice(v: Float): String {
+    fun fmtPrice(v: Double): String {
         val absV = kotlin.math.abs(v)
         return when {
-            absV < 1f -> String.format(Locale.US, "%.6f", v)
-            absV < 100f -> String.format(Locale.US, "%.4f", v)
+            absV < 1.0 -> String.format(Locale.US, "%.6f", v)
+            absV < 100.0 -> String.format(Locale.US, "%.4f", v)
             else -> String.format(Locale.US, "%.2f", v)
         }
     }
@@ -889,6 +1022,7 @@ fun TradingViewFullscreenDialog(
     isLoading: Boolean = false,
     chartEngineMode: String = "BINANCE_TV_CLOUD",
     chartTimeframe: String = "1h",
+    selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
     showEma: Boolean,
     showVolume: Boolean,
     isFa: Boolean,
@@ -936,7 +1070,11 @@ fun TradingViewFullscreenDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (asset.contains("IRT")) "USDT/IRT" else "$asset/USDT",
+                            text = when {
+                                asset.contains("IRT") -> "USDT/IRT"
+                                asset.contains("XAU", ignoreCase = true) -> "XAU/USD"
+                                else -> "$asset/USDT"
+                            },
                             color = IbkrTextPrimary,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -978,7 +1116,7 @@ fun TradingViewFullscreenDialog(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            listOf("1m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
+                            listOf("1m", "3m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
                                 val isSelected = chartTimeframe.equals(tf, ignoreCase = true)
                                 Box(
                                     modifier = Modifier
@@ -1034,7 +1172,11 @@ fun TradingViewFullscreenDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = if (asset.contains("IRT")) "USDT/IRT" else "$asset/USDT",
+                                text = when {
+                                    asset.contains("IRT") -> "USDT/IRT"
+                                    asset.contains("XAU", ignoreCase = true) -> "XAU/USD"
+                                    else -> "$asset/USDT"
+                                },
                                 color = IbkrTextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1095,7 +1237,7 @@ fun TradingViewFullscreenDialog(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            listOf("1m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
+                            listOf("1m", "3m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
                                 val isSelected = chartTimeframe.equals(tf, ignoreCase = true)
                                 Box(
                                     modifier = Modifier
@@ -1162,6 +1304,7 @@ fun TradingViewFullscreenDialog(
                             TradingViewBinanceCloudWebView(
                                 asset = asset,
                                 timeframe = chartTimeframe,
+                                selectedExchangeSource = selectedExchangeSource,
                                 isFa = isFa,
                                 onSwitchToQuant = { onToggleChartEngine("QUANT_LOCAL") },
                                 modifier = Modifier.fillMaxSize()

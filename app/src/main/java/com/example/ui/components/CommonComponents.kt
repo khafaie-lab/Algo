@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -60,6 +61,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.network.DataFreshnessState
+import com.example.network.FreshnessStatus
+import com.example.quant.QuantScannerEngine
 import com.example.ui.theme.*
 import com.example.ui.screens.*
 import java.text.SimpleDateFormat
@@ -181,18 +185,28 @@ fun PositionRiskCalculatorDialog(
     }
 
     val assetSymbol = opportunity?.symbol ?: currentAsset
+    val isToman = assetSymbol.contains("IRT", ignoreCase = true) || currentPriceStr.contains("تومان")
     val isShort = opportunity?.direction?.equals("SHORT", ignoreCase = true) == true
-    val defaultEntry = opportunity?.let { parsePrice(it.entryPrice) } ?: parsePrice(currentPriceStr)
-    val defaultSl = opportunity?.let { parsePrice(it.stopLoss) } ?: (if (isShort) defaultEntry * 1.015 else defaultEntry * 0.985)
-    val defaultTp1 = opportunity?.let { parsePrice(it.tp1) } ?: (if (isShort) defaultEntry * 0.97 else defaultEntry * 1.03)
-    val defaultTp2 = opportunity?.let { parsePrice(it.tp2) } ?: (if (isShort) defaultEntry * 0.95 else defaultEntry * 1.05)
+    val defaultEntry = opportunity?.let {
+        if (it.entryPriceValue > 0.0) it.entryPriceValue else parsePrice(it.entryPrice)
+    } ?: parsePrice(currentPriceStr)
+    val defaultSl = opportunity?.let {
+        if (it.stopLossValue > 0.0) it.stopLossValue else parsePrice(it.stopLoss)
+    } ?: (if (isShort) defaultEntry * 1.015 else defaultEntry * 0.985)
+    val defaultTp1 = opportunity?.let {
+        if (it.tp1Value > 0.0) it.tp1Value else parsePrice(it.tp1)
+    } ?: (if (isShort) defaultEntry * 0.97 else defaultEntry * 1.03)
+    val defaultTp2 = opportunity?.let {
+        if (it.tp2Value > 0.0) it.tp2Value else parsePrice(it.tp2)
+    } ?: (if (isShort) defaultEntry * 0.95 else defaultEntry * 1.05)
 
     var equityText by remember { mutableStateOf("10000") }
     var selectedRiskPct by remember { mutableFloatStateOf(1.0f) }
-    var entryText by remember { mutableStateOf(String.format(Locale.US, if (defaultEntry < 1.0) "%.4f" else "%.2f", defaultEntry)) }
-    var slText by remember { mutableStateOf(String.format(Locale.US, if (defaultSl < 1.0) "%.4f" else "%.2f", defaultSl)) }
-    var tp1Text by remember { mutableStateOf(String.format(Locale.US, if (defaultTp1 < 1.0) "%.4f" else "%.2f", defaultTp1)) }
-    var tp2Text by remember { mutableStateOf(String.format(Locale.US, if (defaultTp2 < 1.0) "%.4f" else "%.2f", defaultTp2)) }
+    val decFmt = if (isToman) "%.0f" else if (defaultEntry < 1.0) "%.4f" else "%.2f"
+    var entryText by remember { mutableStateOf(String.format(Locale.US, decFmt, defaultEntry)) }
+    var slText by remember { mutableStateOf(String.format(Locale.US, decFmt, defaultSl)) }
+    var tp1Text by remember { mutableStateOf(String.format(Locale.US, decFmt, defaultTp1)) }
+    var tp2Text by remember { mutableStateOf(String.format(Locale.US, decFmt, defaultTp2)) }
 
     val equity = equityText.toDoubleOrNull() ?: 10000.0
     val entry = entryText.toDoubleOrNull() ?: defaultEntry
@@ -242,27 +256,38 @@ fun PositionRiskCalculatorDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Text("🧮", fontSize = 16.sp)
                             Column {
                                 Text(
                                     if (isFa) "ماشین‌حساب هوشمند مدیریت سرمایه و حجم" else "Smart Position Size & Risk Calculator",
                                     color = Slate50,
-                                    fontSize = 12.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = VazirmatnFontFamily
                                 )
                                 Text(
-                                    "${assetSymbol}/USDT • ${if (isShort) "🔴 پوزیشن فروش (SHORT)" else "🟢 پوزیشن خرید (LONG)"}",
+                                    "${if (isToman) "USDT/IRT" else "$assetSymbol/USDT"} • ${if (isShort) "🔴 SHORT" else "🟢 LONG"}",
                                     color = if (isShort) Rose400 else Emerald400,
-                                    fontSize = 10.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
                         }
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
-                            Text("✕", color = Slate400, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = if (isFa) "بستن" else "Close",
+                                tint = Slate400
+                            )
                         }
                     }
 
@@ -273,7 +298,7 @@ fun PositionRiskCalculatorDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(if (isFa) "کل موجودی حساب ($):" else "Account Equity ($):", color = Slate300, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                            Text(if (isFa) "کل موجودی حساب ($):" else "Account Equity ($):", color = Slate300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                             BasicTextField(
                                 value = equityText,
                                 onValueChange = { equityText = it },
@@ -290,7 +315,7 @@ fun PositionRiskCalculatorDialog(
 
                         // Risk % Chips
                         Column(modifier = Modifier.weight(1.2f)) {
-                            Text(if (isFa) "درصد ریسک در معامله:" else "Risk % per Trade:", color = Slate300, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                            Text(if (isFa) "درصد ریسک در معامله:" else "Risk % per Trade:", color = Slate300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 listOf(0.5f, 1.0f, 2.0f, 3.0f).forEach { r ->
                                     val isSel = selectedRiskPct == r
@@ -300,12 +325,12 @@ fun PositionRiskCalculatorDialog(
                                             .background(if (isSel) Blue600.copy(alpha = 0.6f) else Color(0x18FFFFFF))
                                             .border(1.dp, if (isSel) Cyan400 else Color.Transparent, RoundedCornerShape(6.dp))
                                             .clickable { selectedRiskPct = r }
-                                            .padding(horizontal = 5.dp, vertical = 6.dp)
+                                            .padding(horizontal = 6.dp, vertical = 6.dp)
                                     ) {
                                         Text(
                                             "$r%",
                                             color = if (isSel) Cyan300 else Slate400,
-                                            fontSize = 10.5.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = FontFamily.Monospace
                                         )
@@ -321,11 +346,11 @@ fun PositionRiskCalculatorDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(if (isFa) "نقطه ورود:" else "Entry:", color = Slate300, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                            Text(if (isFa) "نقطه ورود:" else "Entry:", color = Slate300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                             BasicTextField(
                                 value = entryText,
                                 onValueChange = { entryText = it },
-                                textStyle = TextStyle(color = Slate100, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                                textStyle = TextStyle(color = Slate100, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(6.dp))
@@ -336,11 +361,11 @@ fun PositionRiskCalculatorDialog(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(if (isFa) "حد ضرر (SL):" else "Stop Loss:", color = Rose400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                            Text(if (isFa) "حد ضرر (SL):" else "Stop Loss:", color = Rose400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                             BasicTextField(
                                 value = slText,
                                 onValueChange = { slText = it },
-                                textStyle = TextStyle(color = Rose400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+                                textStyle = TextStyle(color = Rose400, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(6.dp))
@@ -351,11 +376,11 @@ fun PositionRiskCalculatorDialog(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(if (isFa) "حد سود ۱ (TP1):" else "TP1:", color = Emerald400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                            Text(if (isFa) "حد سود ۱ (TP1):" else "TP1:", color = Emerald400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                             BasicTextField(
                                 value = tp1Text,
                                 onValueChange = { tp1Text = it },
-                                textStyle = TextStyle(color = Emerald400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+                                textStyle = TextStyle(color = Emerald400, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(6.dp))
@@ -382,7 +407,7 @@ fun PositionRiskCalculatorDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column {
-                                    Text(if (isFa) "حداکثر ضرر مجاز:" else "Max Risk Amount:", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "حداکثر ضرر مجاز:" else "Max Risk Amount:", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
                                         "$${String.format(Locale.US, "%,.2f", calcResult.totalRiskAmount)} (${selectedRiskPct}%)",
                                         color = Rose400,
@@ -392,7 +417,7 @@ fun PositionRiskCalculatorDialog(
                                     )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(if (isFa) "فاصله استاپ:" else "Stop Distance:", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "فاصله استاپ:" else "Stop Distance:", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
                                         String.format(Locale.US, "%.2f%%", calcResult.stopDistancePercent),
                                         color = Amber400,
@@ -403,16 +428,20 @@ fun PositionRiskCalculatorDialog(
                                 }
                             }
 
-                            Divider(color = Color(0x18FFFFFF))
+                            HorizontalDivider(color = Color(0x18FFFFFF))
+
+                            val displayUnits = if (isToman) calcResult.positionSizeUnits * entry else calcResult.positionSizeUnits
+                            val displayTotal = if (isToman) calcResult.positionSizeTotalValue * entry else calcResult.positionSizeTotalValue
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column {
-                                    Text(if (isFa) "حجم مجاز معامله:" else "Position Size (Units):", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "حجم مجاز معامله:" else "Position Size (Units):", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
-                                        "${String.format(Locale.US, if (calcResult.positionSizeUnits < 1.0) "%.4f" else "%.2f", calcResult.positionSizeUnits)} $assetSymbol",
+                                        if (isToman) "${String.format(Locale.US, "%,.1f", displayUnits)} USDT"
+                                        else "${String.format(Locale.US, if (calcResult.positionSizeUnits < 1.0) "%.4f" else "%.2f", calcResult.positionSizeUnits)} $assetSymbol",
                                         color = Cyan300,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -420,9 +449,10 @@ fun PositionRiskCalculatorDialog(
                                     )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(if (isFa) "ارزش کل موقعیت:" else "Total Position Value:", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "ارزش کل موقعیت:" else "Total Position Value:", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
-                                        "$${String.format(Locale.US, "%,.2f", calcResult.positionSizeTotalValue)}",
+                                        if (isToman) "${String.format(Locale.US, "%,.0f تومان", displayTotal)}"
+                                        else "$${String.format(Locale.US, "%,.2f", calcResult.positionSizeTotalValue)}",
                                         color = Slate100,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -431,16 +461,17 @@ fun PositionRiskCalculatorDialog(
                                 }
                             }
 
-                            Divider(color = Color(0x18FFFFFF))
+                            HorizontalDivider(color = Color(0x18FFFFFF))
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column {
-                                    Text(if (isFa) "سود در TP1 (هدف اول):" else "Profit at TP1:", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "سود در TP1 (هدف اول):" else "Profit at TP1:", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
-                                        "+$${String.format(Locale.US, "%,.2f", calcResult.tp1ProfitAmount)}",
+                                        if (isToman) "+${String.format(Locale.US, "%,.0f تومان", calcResult.tp1ProfitAmount * entry)}"
+                                        else "+$${String.format(Locale.US, "%,.2f", calcResult.tp1ProfitAmount)}",
                                         color = Emerald400,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -448,7 +479,7 @@ fun PositionRiskCalculatorDialog(
                                     )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(if (isFa) "نسبت ریسک به ریوارد:" else "Risk / Reward Ratio:", color = Slate400, fontSize = 9.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Text(if (isFa) "نسبت ریسک به ریوارد:" else "Risk / Reward Ratio:", color = Slate400, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
                                     Text(
                                         "R:R ${calcResult.riskRewardRatio}",
                                         color = Amber400,
@@ -475,9 +506,9 @@ fun PositionRiskCalculatorDialog(
                             Text(
                                 calcResult.breakevenRule,
                                 color = Indigo200,
-                                fontSize = 9.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = VazirmatnFontFamily,
-                                lineHeight = 14.sp
+                                lineHeight = 16.sp
                             )
                         }
                     }
@@ -517,6 +548,7 @@ fun FrostedTopBar(
     isFa: Boolean,
     nobitexOrderBook: NobitexOrderBook?,
     nobitexMarkets: List<NobitexMarketItem> = emptyList(),
+    dataFreshness: DataFreshnessState = DataFreshnessState(),
     onOpenMenu: () -> Unit = {},
     onOpenThemeSwitcher: () -> Unit = {},
     onOpenNobitexDepth: () -> Unit,
@@ -532,13 +564,16 @@ fun FrostedTopBar(
         else -> "QuantPro"
     }
 
-    val subtitleBadge = when (currentTab) {
-        "MARKET" -> if (isFa) "لایو نوبیتکس" else "NOBITEX & BINANCE"
-        "CHART" -> if (isFa) "تحلیل تکنیکال دوگانه" else "DUAL CHART ENGINE"
-        "SCANNER" -> if (isFa) "اسمارت مانی" else "SMART MONEY"
-        "JOURNAL" -> if (isFa) "تراز نهادی" else "INSTITUTIONAL"
-        "MORE" -> if (isFa) "تنظیمات سیستم" else "SYSTEM RULES"
-        else -> "IBKR STYLE"
+    val freshColor = when (dataFreshness.status) {
+        FreshnessStatus.LIVE -> IbkrGreen
+        FreshnessStatus.STALE -> Amber400
+        FreshnessStatus.OFFLINE -> IbkrRed
+    }
+    val minsOld = dataFreshness.minutesOld()
+    val subtitleBadge = when (dataFreshness.status) {
+        FreshnessStatus.LIVE -> if (isFa) "زنده" else "LIVE"
+        FreshnessStatus.STALE -> if (minsOld > 0) "${minsOld}m" else (if (isFa) "قدیمی" else "STALE")
+        FreshnessStatus.OFFLINE -> if (isFa) "آفلاین" else "OFFLINE"
     }
 
     TopAppBar(
@@ -558,50 +593,63 @@ fun FrostedTopBar(
             }
         },
         title = {
-            Column(verticalArrangement = Arrangement.Center) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        titleText,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = IbkrTextPrimary,
-                        fontFamily = VazirmatnFontFamily
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    titleText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = IbkrTextPrimary,
+                    fontFamily = VazirmatnFontFamily,
+                    maxLines = 1
+                )
+                Row(
+                    modifier = Modifier
+                        .background(IbkrSurfaceVariant, RoundedCornerShape(5.dp))
+                        .border(0.8.dp, freshColor.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Box(
                         modifier = Modifier
-                            .background(IbkrSurfaceVariant, RoundedCornerShape(4.dp))
-                            .border(0.8.dp, IbkrBorder, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = subtitleBadge,
-                            fontSize = 8.5.sp,
-                            color = IbkrBid,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(freshColor)
+                    )
+                    Text(
+                        text = subtitleBadge,
+                        fontSize = 11.sp,
+                        color = freshColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = VazirmatnFontFamily,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         },
         actions = {
-            // Live Nobitex Tether Toman Badge
-            val liveUsdtToman = nobitexMarkets.find { it.symbol == "USDT/IRT" }?.priceToman
-                ?: (if (nobitexOrderBook != null && nobitexOrderBook.symbol == "USDT/IRT") nobitexOrderBook.lastTradePrice else 268755.0)
-            val tomanPriceFormatted = String.format(Locale.US, "%,.0f", liveUsdtToman)
-            val usdtChange = nobitexMarkets.find { it.symbol == "USDT/IRT" }?.dayChange ?: -0.14
-            val isPositive = usdtChange >= 0
+            // Live Nobitex Tether Toman Badge (No hardcoded fake price fallback)
+            val usdtMarket = nobitexMarkets.find { it.symbol == "USDT/IRT" }
+            val liveUsdtToman = usdtMarket?.priceToman?.takeIf { it > 0.0 }
+                ?: nobitexOrderBook?.takeIf { it.symbol == "USDT/IRT" && it.lastTradePrice > 0.0 }?.lastTradePrice
+                ?: 0.0
+            val tomanPriceFormatted = if (liveUsdtToman > 0.0) String.format(Locale.US, "%,.0f", liveUsdtToman) else "--"
+            val usdtChange = usdtMarket?.dayChange
+            val dotColor = when {
+                liveUsdtToman <= 0.0 -> IbkrTextSecondary
+                (usdtChange ?: 0.0) >= 0.0 -> IbkrGreen
+                else -> IbkrRed
+            }
 
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(6.dp))
                     .background(IbkrSurface)
                     .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
                     .clickable { onOpenNobitexDepth() }
-                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
@@ -611,90 +659,74 @@ fun FrostedTopBar(
                     Box(
                         modifier = Modifier
                             .size(5.dp)
-                            .background(if (isPositive) IbkrGreen else IbkrRed, CircleShape)
+                            .background(dotColor, CircleShape)
                     )
                     Text(
                         text = "USDT",
                         color = IbkrTextSecondary,
-                        fontSize = 9.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
                         text = tomanPriceFormatted,
                         color = IbkrTextPrimary,
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
-
-            // Notification Bell with Red Dot (Matching Screenshot 4 and 5)
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onRefresh() },
-                contentAlignment = Alignment.Center
+            // Refresh button
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.minimumInteractiveComponentSize()
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Notifications,
-                    contentDescription = "Notifications",
-                    tint = IbkrTextPrimary,
-                    modifier = Modifier.size(19.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(IbkrRed)
-                        .align(Alignment.TopEnd)
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = if (isFa) "بروزرسانی قیمت‌های زنده" else "Refresh market feeds",
+                        tint = IbkrTextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
 
             // Live Theme Switcher Quick Button
-            Box(
+            IconButton(
+                onClick = onOpenThemeSwitcher,
                 modifier = Modifier
-                    .size(32.dp)
+                    .minimumInteractiveComponentSize()
                     .testTag("top_bar_theme_button")
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(IbkrSurface)
-                    .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
-                    .clickable { onOpenThemeSwitcher() },
-                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Filled.Palette,
                     contentDescription = if (isFa) "سوییچر قالب" else "Switch Theme",
                     tint = IbkrBid,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
-
-            Spacer(modifier = Modifier.width(4.dp))
 
             // Language Toggle Chip
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(6.dp))
                     .background(IbkrSurface)
                     .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
                     .clickable { onToggleLanguage() }
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = if (isFa) "FA" else "EN",
                     color = IbkrBid,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
             }
-
         },
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = IbkrCanvas,
@@ -703,6 +735,191 @@ fun FrostedTopBar(
     )
 }
 
+
+@Composable
+fun FrostedOrderBookCard(
+    nobitexOrderBook: NobitexOrderBook?,
+    isLoading: Boolean,
+    isFa: Boolean,
+    onExecuteClick: () -> Unit
+) {
+    FrostedGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        accentGlow = IbkrBid
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = if (isFa) "دفتر سفارش لحظه‌ای نوبیتکس" else "Nobitex Live OrderBook",
+                        color = IbkrTextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = nobitexOrderBook?.symbol ?: "USDT/IRT",
+                        color = IbkrTextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = AppTheme.colors.accent
+                    )
+                } else if (nobitexOrderBook != null) {
+                    val spreadPct = if (nobitexOrderBook.bestBid > 0.0) {
+                        (nobitexOrderBook.spread / nobitexOrderBook.bestBid) * 100.0
+                    } else 0.0
+                    Surface(
+                        color = if (spreadPct > 0.5) Rose500.copy(alpha = 0.16f) else Emerald500.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) String.format(Locale.US, "اسپرد: %,.0f ت (%.2f%%)", nobitexOrderBook.spread, spreadPct)
+                            else String.format(Locale.US, "Spread: %,.0f T (%.2f%%)", nobitexOrderBook.spread, spreadPct),
+                            color = if (spreadPct > 0.5) Rose400 else Emerald400,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            if (nobitexOrderBook == null) {
+                Surface(
+                    color = AppTheme.colors.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isFa) {
+                            "عمق بازار نوبیتکس در دسترس نیست. پس از برقراری ارتباط با API داده‌های واقعی نمایش داده می‌شوند."
+                        } else {
+                            "Nobitex order book depth unavailable. Real bids and asks will appear once the API responds."
+                        },
+                        color = IbkrTextSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) "بهترین فروش (Ask)" else "Asks",
+                            color = Rose400,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        nobitexOrderBook.asks.take(5).forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%,.0f", entry.price),
+                                    color = Rose400,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.2f", entry.volume),
+                                    color = IbkrTextSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) "بهترین خرید (Bid)" else "Bids",
+                            color = Emerald400,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        nobitexOrderBook.bids.take(5).forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%,.0f", entry.price),
+                                    color = Emerald400,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.2f", entry.volume),
+                                    color = IbkrTextSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = AppTheme.colors.border)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (isFa) String.format(Locale.US, "بازه ۲۴س: %,.0f - %,.0f", nobitexOrderBook.dayLow, nobitexOrderBook.dayHigh)
+                        else String.format(Locale.US, "24H: %,.0f - %,.0f", nobitexOrderBook.dayLow, nobitexOrderBook.dayHigh),
+                        color = IbkrTextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = nobitexOrderBook.lastUpdated,
+                        color = AppTheme.colors.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                Button(
+                    onClick = onExecuteClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("orderbook_paper_trade_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AppTheme.colors.accent)
+                ) {
+                    Text(
+                        text = if (isFa) "ثبت معامله آزمایشی (شبیه‌سازی) تتر" else "Open USDT/IRT Paper Trade",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun FrostedOrderBookDialog(
@@ -723,17 +940,16 @@ fun FrostedOrderBookDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    Box(
+                    IconButton(
+                        onClick = onDismiss,
                         modifier = Modifier
-                            .size(34.dp)
+                            .minimumInteractiveComponentSize()
                             .clip(CircleShape)
                             .background(Color(0x30FFFFFF))
-                            .clickable { onDismiss() },
-                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
-                            contentDescription = "Close",
+                            contentDescription = if (isFa) "بستن دفتر سفارش" else "Close order book",
                             tint = Slate200,
                             modifier = Modifier.size(18.dp)
                         )
@@ -763,111 +979,228 @@ fun FrostedOrderExecutionDialog(
     advisorSetup: AdvisorSetup?,
     isFa: Boolean,
     onDismiss: () -> Unit,
-    onConfirmOrder: () -> Unit
+    onConfirmOrder: (direction: String, entryPrice: String, sl: String, tp1: String, riskPct: Float, lotSize: Double) -> Unit
 ) {
     val isToman = asset.contains("IRT") || currentPrice.contains("تومان")
-    val riskAmount = accountBalance * (riskPercent / 100.0)
-    val isLong = !advisorSetup?.type.equals("SHORT", ignoreCase = true)
+    val spec = remember(asset) { QuantScannerEngine.instrumentSpecFor(asset) }
+    val isGold = spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD
 
     fun parseNumericPrice(raw: String?): Double? =
         raw?.replace("$", "")?.replace("تومان", "")?.replace("ت", "")?.replace(",", "")?.trim()?.toDoubleOrNull()
 
-    val parsedEntry = parseNumericPrice(advisorSetup?.entryPrice) ?: parseNumericPrice(currentPrice)
-    val parsedSl = parseNumericPrice(advisorSetup?.stopLoss)
-    val estPositionSizeText = if (parsedEntry != null && parsedSl != null && parsedEntry > 0.0) {
-        val stopDistPct = (kotlin.math.abs(parsedEntry - parsedSl) / parsedEntry).coerceAtLeast(0.0015)
-        if (isToman) String.format(Locale.US, "%,.0f تومان", riskAmount / stopDistPct)
-        else "$${String.format(Locale.US, "%,.2f", riskAmount / stopDistPct)}"
-    } else {
-        if (isFa) "در حال محاسبه ATR..." else "Calculating ATR..."
+    val initialEntryVal = advisorSetup?.entryPriceValue?.takeIf { it > 0.0 }
+        ?: parseNumericPrice(advisorSetup?.entryPrice)
+        ?: parseNumericPrice(currentPrice)
+        ?: 0.0
+    val initDir = if (advisorSetup?.type.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG"
+    val decFmt = if (isToman) "%.0f" else if (initialEntryVal in 0.0001..0.9999) "%.4f" else "%.2f"
+    val initSlVal = advisorSetup?.stopLossValue?.takeIf { it > 0.0 }
+        ?: parseNumericPrice(advisorSetup?.stopLoss)
+        ?: if (initDir == "SHORT") initialEntryVal * 1.015 else initialEntryVal * 0.985
+    val initTpVal = advisorSetup?.tp1Value?.takeIf { it > 0.0 }
+        ?: parseNumericPrice(advisorSetup?.tp1)
+        ?: if (initDir == "SHORT") initialEntryVal * 0.97 else initialEntryVal * 1.03
+
+    var direction by remember { mutableStateOf(initDir) }
+    var orderType by remember { mutableStateOf(advisorSetup?.suggestedOrderType?.ifBlank { "MARKET" } ?: "MARKET") }
+    var entryText by remember { mutableStateOf(if (initialEntryVal > 0.0) String.format(Locale.US, decFmt, initialEntryVal) else "") }
+    var slText by remember { mutableStateOf(if (initSlVal > 0.0) String.format(Locale.US, decFmt, initSlVal) else "") }
+    var tp1Text by remember { mutableStateOf(if (initTpVal > 0.0) String.format(Locale.US, decFmt, initTpVal) else "") }
+    var selectedRiskPct by remember {
+        mutableFloatStateOf(if (isGold) min(riskPercent, spec.beginnerMaxRiskPct) else riskPercent)
     }
+
+    val entryNum = entryText.replace(",", "").toDoubleOrNull() ?: initialEntryVal
+    val slNum = slText.replace(",", "").toDoubleOrNull() ?: initSlVal
+    val tpNum = tp1Text.replace(",", "").toDoubleOrNull() ?: initTpVal
+    val riskAmount = accountBalance * (selectedRiskPct / 100.0)
+    val lotCalc = remember(riskAmount, entryNum, slNum, spec) {
+        QuantScannerEngine.calculateMtLotSize(riskAmount, entryNum, slNum, spec)
+    }
+    val stopDist = kotlin.math.abs(entryNum - slNum)
+    val tpDist = kotlin.math.abs(tpNum - entryNum)
+    val rrText = if (stopDist > 0.0) String.format(Locale.US, "1:%.2f", tpDist / stopDist) else "--"
+    val isLong = direction == "LONG"
 
     fun fmtMoney(v: Double): String = if (isToman) String.format(Locale.US, "%,.0f تومان", v) else "$${String.format(Locale.US, "%,.2f", v)}"
 
     Dialog(onDismissRequest = onDismiss) {
         FrostedGlassCard(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(26.dp),
+            shape = RoundedCornerShape(24.dp),
             accentGlow = if (isToman) Amber400 else if (isLong) Emerald500 else Rose500
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isFa) "تاییدیه ثبت آزمایشی معامله (شبیه‌سازی)" else "PAPER ORDER CONFIRMATION",
+                            text = if (isFa) "تیکت سفارش آزمایشی (قابل ویرایش)" else "IN-APP PAPER ORDER TICKET",
                             color = Slate400,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
                             fontFamily = VazirmatnFontFamily
                         )
                         Text(
                             text = when {
-                                isToman -> "USDT/IRT ${if (isFa) "معامله تومانی" else "TOMAN ORDER"}"
-                                isLong -> "$asset/USD ${if (isFa) "خرید کوانت (LONG)" else "QUANT LONG"}"
-                                else -> "$asset/USD ${if (isFa) "فروش کوانت (SHORT)" else "QUANT SHORT"}"
+                                isToman -> "USDT/IRT"
+                                isGold -> "XAU/USD (GOLD)"
+                                else -> "$asset/USDT"
                             },
                             color = Slate100,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = VazirmatnFontFamily
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .background(
-                                (if (isToman) Amber400 else if (isLong) Emerald500 else Rose500).copy(alpha = 0.2f),
-                                RoundedCornerShape(8.dp)
-                            )
-                            .border(
-                                1.dp,
-                                (if (isToman) Amber400 else if (isLong) Emerald500 else Rose500).copy(alpha = 0.4f),
-                                RoundedCornerShape(8.dp)
-                            )
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = advisorSetup?.grade ?: "LOADING",
-                            color = if (isToman) Amber400 else if (isLong) Emerald400 else Rose400,
-                            fontSize = 11.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
                     }
-                }
-
-                HorizontalDivider(color = Color(0x18FFFFFF))
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FrostedOrderParamRow(if (isFa) "قیمت ورود" else "Entry Spot", currentPrice, isFa)
-                    advisorSetup?.let { setup ->
-                        FrostedOrderParamRow(if (isFa) "تارگت ۱ (۵۰٪ + ریسک‌فری)" else "TP 1 (50% + Breakeven)", setup.tp1, isFa)
-                        FrostedOrderParamRow(if (isFa) "تارگت ۲ (۳۰٪)" else "TP 2 (30%)", setup.tp2, isFa)
-                        FrostedOrderParamRow(if (isFa) "تارگت ۳ (۲۰٪ رانر)" else "TP 3 (20% Runner)", setup.tp3, isFa)
-                        FrostedOrderParamRow(if (isFa) "حد ضرر (ATR ساختار)" else "Stop Loss (ATR)", setup.stopLoss, isFa)
+                    IconButton(onClick = onDismiss, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(Icons.Filled.Close, contentDescription = if (isFa) "بستن" else "Close", tint = Slate400)
                     }
-                    FrostedOrderParamRow(
-                        title = if (isFa) "مقدار ریسک (${riskPercent}٪)" else "Risk Amount (${riskPercent}%)",
-                        value = fmtMoney(riskAmount),
-                        isFa = isFa
+                }
+
+                // Editable Direction + Order Type Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("LONG" to if (isFa) "خرید (BUY)" else "BUY / LONG", "SHORT" to if (isFa) "فروش (SELL)" else "SELL / SHORT").forEach { (dirKey, dirLbl) ->
+                        val isSel = direction == dirKey
+                        val clr = if (dirKey == "LONG") Emerald500 else Rose500
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) clr.copy(alpha = 0.25f) else Color(0x14FFFFFF))
+                                .border(1.dp, if (isSel) clr else Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                                .clickable { direction = dirKey }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(dirLbl, color = if (isSel) Color.White else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = VazirmatnFontFamily)
+                        }
+                    }
+                    listOf("MARKET", "LIMIT").forEach { ot ->
+                        val isSel = orderType == ot
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) Amber400.copy(alpha = 0.25f) else Color(0x14FFFFFF))
+                                .border(1.dp, if (isSel) Amber400 else Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                                .clickable { orderType = ot }
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(ot, color = if (isSel) Amber300 else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+
+                // Editable Entry / SL / TP1 fields
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TicketPriceField(
+                        label = if (isFa) "قیمت ورود" else "Entry",
+                        value = entryText,
+                        onValueChange = { entryText = it },
+                        accent = Cyan300,
+                        modifier = Modifier.weight(1f)
                     )
-                    FrostedOrderParamRow(
-                        title = if (isFa) "حجم پوزیشن بر اساس SL" else "Est. Position Size (SL)",
-                        value = estPositionSizeText,
-                        isFa = isFa
+                    TicketPriceField(
+                        label = if (isFa) "حد ضرر SL" else "Stop Loss",
+                        value = slText,
+                        onValueChange = { slText = it },
+                        accent = Rose400,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TicketPriceField(
+                        label = if (isFa) "حد سود TP1" else "Target TP1",
+                        value = tp1Text,
+                        onValueChange = { tp1Text = it },
+                        accent = Emerald400,
+                        modifier = Modifier.weight(1f)
                     )
                 }
 
-                HorizontalDivider(color = Color(0x18FFFFFF))
+                // Risk % Selector (Beginner-safe Gold 0.5% notice)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (isGold) {
+                            if (isFa) "درصد ریسک (توصیه طلا برای تازه‌کار ≤ ۰.۵٪):" else "Risk % (Gold beginner cap ≤ 0.5%):"
+                        } else {
+                            if (isFa) "درصد ریسک معامله:" else "Risk % per trade:"
+                        },
+                        color = if (isGold && selectedRiskPct > spec.beginnerMaxRiskPct) Amber300 else Slate300,
+                        fontSize = 11.sp,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0.25f, 0.5f, 1.0f, 2.0f).forEach { r ->
+                            val isSel = kotlin.math.abs(selectedRiskPct - r) < 0.05f
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSel) Blue600.copy(alpha = 0.5f) else Color(0x18FFFFFF))
+                                    .border(1.dp, if (isSel) Cyan400 else Color(0x22FFFFFF), RoundedCornerShape(6.dp))
+                                    .clickable { selectedRiskPct = r }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text("$r%", color = if (isSel) Cyan300 else Slate300, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                }
+
+                // Live Lot & Risk Summary
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0B111E))
+                        .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        FrostedOrderParamRow(if (isFa) "مقدار ریسک (${selectedRiskPct}٪)" else "Risk Amount", fmtMoney(riskAmount), isFa)
+                        FrostedOrderParamRow(if (isFa) "نسبت R:R محاسبه‌شده" else "Computed R:R", rrText, isFa)
+                        FrostedOrderParamRow(
+                            title = if (isFa) if (isGold) "حجم MT5 (استاندارد ۱۰۰ انس)" else "حجم پیشنهادی" else "Calculated Lot",
+                            value = if (isGold) "${String.format(Locale.US, "%.2f Lot", lotCalc.clampedLots)} (${String.format(Locale.US, "%.1f oz", lotCalc.clampedLots * 100.0)})"
+                            else String.format(Locale.US, "%.2f Lot", lotCalc.clampedLots),
+                            isFa = isFa
+                        )
+                    }
+                }
+
+                if (isGold && lotCalc.isUnderMinLot) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Amber500.copy(alpha = 0.16f))
+                            .border(1.dp, Amber400.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) "⚠️ با سرمایه و فاصله حدضرر فعلی، حجم واقعی طلا کمتر از حداقل ۰.۰۱ لات است (${String.format(Locale.US, "%.3f", lotCalc.exactLots)} لات). ثبت روی حداقل ۰.۰۱ لات ریسک دلاری واقعی شما را به حدود $${String.format(Locale.US, "%.1f", lotCalc.actualRiskAtMinLotUsd)} افزایش می‌دهد."
+                            else "⚠️ Exact Gold risk size (${String.format(Locale.US, "%.3f", lotCalc.exactLots)} lots) is below broker 0.01 min lot. Using 0.01 lot increases real risk to ~$${String.format(Locale.US, "%.1f", lotCalc.actualRiskAtMinLotUsd)}.",
+                            color = Amber300,
+                            fontSize = 11.sp,
+                            fontFamily = VazirmatnFontFamily,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
                         onClick = onDismiss,
@@ -879,9 +1212,24 @@ fun FrostedOrderExecutionDialog(
                     }
 
                     Button(
-                        onClick = onConfirmOrder,
+                        onClick = {
+                            val fmtOut: (Double) -> String = { v ->
+                                if (isToman) String.format(Locale.US, "%,.0f تومان", v)
+                                else if (v < 1.0) String.format(Locale.US, "$%.4f", v)
+                                else String.format(Locale.US, "$%,.2f", v)
+                            }
+                            onConfirmOrder(
+                                direction,
+                                fmtOut(entryNum),
+                                fmtOut(slNum),
+                                fmtOut(tpNum),
+                                selectedRiskPct,
+                                lotCalc.clampedLots
+                            )
+                        },
+                        enabled = entryNum > 0.0 && slNum > 0.0 && tpNum > 0.0,
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.4f)
                             .testTag("confirm_order_submit"),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -889,7 +1237,11 @@ fun FrostedOrderExecutionDialog(
                             contentColor = if (isToman) DarkCanvasBackground else Color.White
                         )
                     ) {
-                        Text(if (isFa) "تایید و ثبت آزمایشی (شبیه‌سازی)" else "Confirm Paper Order", fontWeight = FontWeight.Bold, fontFamily = VazirmatnFontFamily)
+                        Text(
+                            if (isFa) "ثبت آزمایشی در ژورنال" else "Record Paper Order",
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = VazirmatnFontFamily
+                        )
                     }
                 }
             }
@@ -897,172 +1249,266 @@ fun FrostedOrderExecutionDialog(
     }
 }
 
-/**
- * Dispatches trade order parameters to MetaTrader 5 or MetaTrader 4 app via deep-link intent,
- * copies trade parameters to clipboard as a seamless fallback, and redirects to Google Play
- * if MetaTrader is not installed.
- */
-fun launchMetaTraderOrder(
-    context: Context,
-    request: OrderExecutionRequest,
-    lotSize: Double,
-    preferMt5: Boolean
+@Composable
+private fun TicketPriceField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    accent: Color,
+    modifier: Modifier = Modifier
 ) {
-    val cleanSym = request.symbol.replace("/", "").replace(" ", "").uppercase()
-    val mtSymbol = when {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(text = label, color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = VazirmatnFontFamily)
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            textStyle = TextStyle(color = Slate100, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF0F172A))
+                .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 7.dp)
+        )
+    }
+}
+
+fun formatMtBrokerSymbol(symbol: String, brokerSuffix: String): String {
+    val cleanSym = symbol.replace("/", "").replace(" ", "").uppercase()
+    val baseMtSymbol = when {
+        cleanSym.startsWith("XAU") || cleanSym == "GOLD" -> "XAUUSD"
+        cleanSym.startsWith("PAXG") -> "PAXGUSD"
         cleanSym.startsWith("BTC") -> "BTCUSD"
         cleanSym.startsWith("ETH") -> "ETHUSD"
         cleanSym.startsWith("SOL") -> "SOLUSD"
         cleanSym.startsWith("TON") -> "TONUSD"
         cleanSym.startsWith("DOGE") -> "DOGEUSD"
-        cleanSym.contains("IRT") -> "USDTIRT"
+        cleanSym.endsWith("USD") -> cleanSym
         else -> "${cleanSym}USD"
     }
+    return "$baseMtSymbol$brokerSuffix"
+}
 
-    val action = if (request.direction.equals("SHORT", ignoreCase = true)) "SELL" else "BUY"
-    val cleanPrice = request.entryPrice.replace("$", "").replace("تومان", "").replace(",", "").trim()
-    val cleanSl = request.stopLoss.replace("$", "").replace("تومان", "").replace(",", "").trim()
-    val cleanTp = request.tp1.replace("$", "").replace("تومان", "").replace(",", "").trim()
-    val lotStr = String.format(Locale.US, "%.2f", lotSize)
-
-    // 1. Copy exact trading instructions to clipboard for zero friction
-    val summaryText = "$action $mtSymbol | Entry: $cleanPrice | SL: $cleanSl | TP: $cleanTp | Lot: $lotStr"
+private fun copyToClipboard(context: Context, label: String, value: String) {
     try {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        if (clipboard != null) {
-            val clip = ClipData.newPlainText("MetaTrader Trade Order", summaryText)
-            clipboard.setPrimaryClip(clip)
-        }
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
     } catch (_: Exception) {}
+}
 
-    // 2. Launch MetaTrader via deep link scheme
-    val scheme = if (preferMt5) "metatrader5" else "metatrader4"
+fun openMetaTraderStore(context: Context, preferMt5: Boolean) {
     val packageName = if (preferMt5) "net.metaquotes.metatrader5" else "net.metaquotes.metatrader4"
-    val deepLinkUri = Uri.parse(
-        "$scheme://trade?symbol=$mtSymbol&action=$action&volume=$lotStr&price=$cleanPrice&sl=$cleanSl&tp=$cleanTp"
-    )
-
-    var launched = false
     try {
-        val deepLinkIntent = Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
+        val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            setPackage(packageName)
         }
-        context.startActivity(deepLinkIntent)
-        launched = true
-    } catch (_: Exception) {}
-
-    if (!launched) {
+        context.startActivity(marketIntent)
+    } catch (_: Exception) {
         try {
-            val genericIntent = Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(genericIntent)
-            launched = true
-        } catch (_: Exception) {}
-    }
-
-    if (!launched) {
-        try {
-            val pm = context.packageManager
-            val launchIntent = pm.getLaunchIntentForPackage(packageName)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launchIntent)
-                launched = true
-            }
-        } catch (_: Exception) {}
-    }
-
-    if (!launched) {
-        try {
-            val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(marketIntent)
-        } catch (_: Exception) {
             val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$packageName")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(webIntent)
-        }
+        } catch (_: Exception) {}
     }
 }
 
 /**
- * Dedicated Institutional MetaTrader Order Confirmation Dialog.
- * Allows the user to inspect the full signal setup (Symbol, Direction, Grade, Entry, SL, TP1-3, R:R),
- * choose the destination MetaTrader platform (MT5 / MT4), adjust lot volume,
- * and dispatch the order directly to MetaTrader with 1 tap.
+ * Explicitly launches MetaTrader ONLY when installed (never hijacks to Play Store).
+ * Also copies structured trade parameters to clipboard.
+ */
+fun launchMetaTraderOrder(
+    context: Context,
+    request: OrderExecutionRequest,
+    lotSize: Double,
+    preferMt5: Boolean,
+    symbolSuffix: String = "",
+    onlyIfInstalled: Boolean = true
+): Boolean {
+    if (request.symbol.contains("IRT", ignoreCase = true)) {
+        Toast.makeText(
+            context,
+            "جفت‌ارز تومانی USDT/IRT روی متاتریدر پشتیبانی نمی‌شود.",
+            Toast.LENGTH_SHORT
+        ).show()
+        return false
+    }
+
+    val mtSymbol = formatMtBrokerSymbol(request.symbol, symbolSuffix)
+    val action = if (request.direction.equals("SHORT", ignoreCase = true)) "SELL" else "BUY"
+    val cleanPrice = if (request.entryPriceValue > 0.0) {
+        String.format(Locale.US, if (request.entryPriceValue < 1.0) "%.4f" else "%.2f", request.entryPriceValue)
+    } else {
+        request.entryPrice.replace("$", "").replace("تومان", "").replace(",", "").trim()
+    }
+    val cleanSl = if (request.stopLossValue > 0.0) {
+        String.format(Locale.US, if (request.stopLossValue < 1.0) "%.4f" else "%.2f", request.stopLossValue)
+    } else {
+        request.stopLoss.replace("$", "").replace("تومان", "").replace(",", "").trim()
+    }
+    val cleanTp = if (request.tp1Value > 0.0) {
+        String.format(Locale.US, if (request.tp1Value < 1.0) "%.4f" else "%.2f", request.tp1Value)
+    } else {
+        request.tp1.replace("$", "").replace("تومان", "").replace(",", "").trim()
+    }
+    val lotStr = String.format(Locale.US, "%.2f", lotSize)
+    val orderTypeStr = request.suggestedOrderType.ifBlank { "MARKET" }
+    val invStr = if (request.invalidationPrice.isNotBlank()) " | Inv: ${request.invalidationPrice}" else ""
+
+    val summaryText = "$action $mtSymbol ($orderTypeStr) | Entry: $cleanPrice | SL: $cleanSl | TP1: $cleanTp$invStr | Lot: $lotStr"
+    copyToClipboard(context, "MetaTrader Trade Order", summaryText)
+
+    val packageName = if (preferMt5) "net.metaquotes.metatrader5" else "net.metaquotes.metatrader4"
+    try {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launchIntent)
+            return true
+        }
+    } catch (_: Exception) {}
+
+    if (!onlyIfInstalled) {
+        openMetaTraderStore(context, preferMt5)
+    }
+    return false
+}
+
+/**
+ * Editable In-App Paper Order Ticket + Secondary Expandable MetaTrader 5 Assist.
+ * Default action records an editable paper order inside the app without leaving to MetaTrader/Play Store.
  */
 @Composable
 fun MetaTraderOrderConfirmationDialog(
     request: OrderExecutionRequest,
     isFa: Boolean,
+    accountBalance: Double = 10_000.0,
+    riskPercent: Float = 1.0f,
+    guardrailResult: QuantScannerEngine.PortfolioGuardrailResult? = null,
+    liquidityResult: QuantScannerEngine.LiquidityCheckResult? = null,
+    bridgeConfig: com.example.network.MetaTraderBridgeConfig = com.example.network.MetaTraderBridgeConfig(),
+    onSendMetaApiOrder: (suspend (
+        symbol: String,
+        direction: String,
+        lotSize: Double,
+        entryPrice: Double,
+        stopLoss: Double,
+        tp1: Double,
+        isLimit: Boolean
+    ) -> Result<com.example.network.MetaApiTradeResult>)? = null,
+    onSendWebhook: (suspend (url: String, jsonPayload: String) -> Result<String>)? = null,
     onDismiss: () -> Unit,
-    onConfirmAndSend: (lotSize: Double, preferMt5: Boolean) -> Unit
+    onConfirmAndSend: (
+        direction: String,
+        orderType: String,
+        entryPrice: Double,
+        stopLoss: Double,
+        tp1: Double,
+        riskPct: Float,
+        lotSize: Double,
+        preferMt5: Boolean,
+        brokerSuffix: String
+    ) -> Unit
 ) {
-    var lotSize by remember { mutableDoubleStateOf(request.defaultLot) }
-    var preferMt5 by remember { mutableStateOf(true) }
-    val isShort = request.direction.equals("SHORT", ignoreCase = true)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isIrt = request.symbol.contains("IRT", ignoreCase = true)
+    val spec = remember(request.symbol) { QuantScannerEngine.instrumentSpecFor(request.symbol) }
+    val isGold = spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD
+
+    fun parseNum(raw: String): Double =
+        raw.replace("$", "").replace("تومان", "").replace("ت", "").replace(",", "").trim().toDoubleOrNull() ?: 0.0
+
+    val initEntry = if (request.entryPriceValue > 0.0) request.entryPriceValue else parseNum(request.entryPrice)
+    val initSl = if (request.stopLossValue > 0.0) request.stopLossValue else parseNum(request.stopLoss)
+    val initTp1 = if (request.tp1Value > 0.0) request.tp1Value else parseNum(request.tp1)
+    val decFmt = if (isIrt) "%.0f" else if (initEntry in 0.0001..0.9999) "%.4f" else "%.2f"
+
+    var direction by remember { mutableStateOf(if (request.direction.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG") }
+    var orderType by remember { mutableStateOf(request.suggestedOrderType.ifBlank { "MARKET" }) }
+    var entryText by remember { mutableStateOf(if (initEntry > 0.0) String.format(Locale.US, decFmt, initEntry) else "") }
+    var slText by remember { mutableStateOf(if (initSl > 0.0) String.format(Locale.US, decFmt, initSl) else "") }
+    var tp1Text by remember { mutableStateOf(if (initTp1 > 0.0) String.format(Locale.US, decFmt, initTp1) else "") }
+    var selectedRiskPct by remember {
+        mutableFloatStateOf(if (isGold) min(riskPercent, spec.beginnerMaxRiskPct) else riskPercent)
+    }
+
+    val entryVal = entryText.replace(",", "").toDoubleOrNull() ?: initEntry
+    val slVal = slText.replace(",", "").toDoubleOrNull() ?: initSl
+    val tp1Val = tp1Text.replace(",", "").toDoubleOrNull() ?: initTp1
+    val riskAmount = accountBalance * (selectedRiskPct / 100.0)
+
+    val autoLotCalc = remember(riskAmount, entryVal, slVal, spec) {
+        QuantScannerEngine.calculateMtLotSize(riskAmount, entryVal, slVal, spec)
+    }
+
+    var lotSize by remember { mutableDoubleStateOf(request.defaultLot.coerceAtLeast(0.01)) }
+    var manualLotEdited by remember { mutableStateOf(false) }
+    LaunchedEffect(autoLotCalc.clampedLots) {
+        if (!manualLotEdited && autoLotCalc.clampedLots > 0.0) {
+            lotSize = autoLotCalc.clampedLots
+        }
+    }
+
+    var showMt5Assist by remember { mutableStateOf(bridgeConfig.hasMetaApiCredentials || bridgeConfig.hasWebhookUrl) }
+    var preferMt5 by remember { mutableStateOf(bridgeConfig.preferMt5) }
+    var brokerSuffix by remember { mutableStateOf(bridgeConfig.brokerSuffix) }
+    var webhookUrl by remember { mutableStateOf(bridgeConfig.webhookUrl) }
+    var webhookStatus by remember { mutableStateOf<String?>(null) }
+    var isSendingWebhook by remember { mutableStateOf(false) }
+    var isSendingMetaApi by remember { mutableStateOf(false) }
+    var metaApiStatus by remember { mutableStateOf<String?>(null) }
+    var mtInstalledNotice by remember { mutableStateOf<String?>(null) }
+
+    val isShort = direction.equals("SHORT", ignoreCase = true)
     val actionColor = if (isShort) Rose500 else Emerald500
-    val actionText = if (isFa) (if (isShort) "فروش (SELL / SHORT)" else "خرید (BUY / LONG)") else (if (isShort) "SELL" else "BUY")
+    val stopDist = kotlin.math.abs(entryVal - slVal)
+    val tpDist = kotlin.math.abs(tp1Val - entryVal)
+    val rrStr = if (stopDist > 0.0) String.format(Locale.US, "1:%.2f", tpDist / stopDist) else request.riskReward
 
     Dialog(onDismissRequest = onDismiss) {
         FrostedGlassCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            shape = RoundedCornerShape(26.dp),
+                .padding(vertical = 8.dp),
+            shape = RoundedCornerShape(24.dp),
             accentGlow = actionColor
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .heightIn(max = 580.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                 // Header Row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .background(actionColor.copy(alpha = 0.2f), CircleShape)
-                                    .border(1.dp, actionColor.copy(alpha = 0.5f), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (isShort) Icons.Filled.TrendingDown else Icons.Filled.TrendingUp,
-                                    contentDescription = null,
-                                    tint = actionColor,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            Text(
-                                text = if (isFa) "تاییدیه ثبت آزمایشی معامله (شبیه‌سازی)" else "PAPER TRADE SIMULATION CONFIRMATION",
-                                color = Slate300,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = VazirmatnFontFamily
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${request.symbol} • $actionText",
+                            text = if (isFa) "تیکت سفارش آزمایشی (قابل ویرایش داخل برنامه)" else "IN-APP PAPER ORDER TICKET",
+                            color = Slate300,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                        Text(
+                            text = "${request.symbol} • ${if (isShort) "SHORT" else "LONG"}",
                             color = Slate100,
-                            fontSize = 17.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = VazirmatnFontFamily
                         )
                     }
-
-                    // Grade Badge
                     Box(
                         modifier = Modifier
                             .background(actionColor.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
@@ -1079,87 +1525,169 @@ fun MetaTraderOrderConfirmationDialog(
                     }
                 }
 
-                // Source indicator
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0x18FFFFFF))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(if (isFa) "منبع سیگنال:" else "Source:", color = Slate400, fontSize = 10.sp, fontFamily = VazirmatnFontFamily)
-                    Text(request.source, color = Cyan300, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = VazirmatnFontFamily)
+                // Editable Direction & Order Type toggles
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("LONG" to if (isFa) "خرید (BUY)" else "BUY", "SHORT" to if (isFa) "فروش (SELL)" else "SELL").forEach { (k, lbl) ->
+                        val isSel = direction == k
+                        val c = if (k == "LONG") Emerald500 else Rose500
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) c.copy(alpha = 0.25f) else Color(0x14FFFFFF))
+                                .border(1.dp, if (isSel) c else Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                                .clickable { direction = k }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(lbl, color = if (isSel) Color.White else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = VazirmatnFontFamily)
+                        }
+                    }
+                    listOf("MARKET", "LIMIT").forEach { ot ->
+                        val isSel = orderType == ot
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) Amber400.copy(alpha = 0.25f) else Color(0x14FFFFFF))
+                                .border(1.dp, if (isSel) Amber400 else Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                                .clickable { orderType = ot }
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(ot, color = if (isSel) Amber300 else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        }
+                    }
                 }
 
-                HorizontalDivider(color = Color(0x18FFFFFF))
-
-                // Price levels grid
-                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    FrostedOrderParamRow(if (isFa) "قیمت ورود (Entry)" else "Entry Price", request.entryPrice, isFa)
-                    FrostedOrderParamRow(if (isFa) "حد ضرر (Stop Loss)" else "Stop Loss (SL)", request.stopLoss, isFa)
-                    FrostedOrderParamRow(if (isFa) "تارگت ۱ (TP 1 - ۵۰٪ + ریسک‌فری)" else "Target 1 (TP1 50%)", request.tp1, isFa)
-                    if (request.tp2.isNotEmpty()) {
-                        FrostedOrderParamRow(if (isFa) "تارگت ۲ (TP 2 - ۳۰٪)" else "Target 2 (TP2 30%)", request.tp2, isFa)
+                // Advisory Risk & Correlation Warnings (informational only; never blocks submission)
+                val guardrailWarnings = if (isFa) guardrailResult?.warningsFa.orEmpty() else guardrailResult?.warningsEn.orEmpty()
+                if (guardrailWarnings.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Amber500.copy(alpha = 0.14f))
+                            .border(1.dp, Amber400.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) "⚠️ هشدار مدیریت ریسک (صرفاً جهت اطلاع — ثبت معامله باز است):"
+                            else "⚠️ Risk Advisory (Informational — Order Entry Allowed):",
+                            color = Amber300,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                        guardrailWarnings.forEach { warn ->
+                            Text("• $warn", color = Slate200, fontSize = 11.sp, fontFamily = VazirmatnFontFamily, lineHeight = 16.sp)
+                        }
                     }
-                    if (request.tp3.isNotEmpty()) {
-                        FrostedOrderParamRow(if (isFa) "تارگت ۳ (TP 3 - ۲۰٪ رانر)" else "Target 3 (TP3 20%)", request.tp3, isFa)
-                    }
-                    FrostedOrderParamRow(if (isFa) "نسبت ریسک به ریوارد (R:R)" else "Risk:Reward", request.riskReward, isFa)
                 }
 
-                HorizontalDivider(color = Color(0x18FFFFFF))
+                if (liquidityResult != null && !liquidityResult.isLiquid) {
+                    val liqMsg = if (isFa) liquidityResult.warningFa else liquidityResult.warningEn
+                    if (liqMsg.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Amber500.copy(alpha = 0.15f))
+                                .border(1.dp, Amber400.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                .padding(8.dp)
+                        ) {
+                            Text("⚠️ $liqMsg", color = Amber300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                        }
+                    }
+                }
 
-                // Platform Toggle (MetaTrader 5 vs MetaTrader 4)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        if (isFa) "انتخاب پلتفرم متاتریدر مقصد:" else "Destination MetaTrader Platform:",
-                        color = Slate300,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = VazirmatnFontFamily
+                // Pre-filled Editable Entry / SL / TP1 fields
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TicketPriceField(
+                        label = if (isFa) "ورود (Entry)" else "Entry",
+                        value = entryText,
+                        onValueChange = { entryText = it },
+                        accent = Cyan300,
+                        modifier = Modifier.weight(1f)
                     )
+                    TicketPriceField(
+                        label = if (isFa) "حد ضرر SL" else "SL",
+                        value = slText,
+                        onValueChange = { slText = it },
+                        accent = Rose400,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TicketPriceField(
+                        label = if (isFa) "هدف TP1" else "TP1",
+                        value = tp1Text,
+                        onValueChange = { tp1Text = it },
+                        accent = Emerald400,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Risk % Selector + Gold Beginner Cap Notice
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (preferMt5) Blue600.copy(alpha = 0.35f) else Color(0x15FFFFFF))
-                                .border(1.dp, if (preferMt5) Blue400 else Color(0x25FFFFFF), RoundedCornerShape(10.dp))
-                                .clickable { preferMt5 = true }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "MetaTrader 5 (MT5)",
-                                color = if (preferMt5) Slate50 else Slate400,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
+                        Text(
+                            text = if (isGold) {
+                                if (isFa) "ریسک معامله (توصیه طلا ≤ ۰.۵٪):" else "Risk % (Gold beginner ≤ 0.5%):"
+                            } else {
+                                if (isFa) "درصد ریسک معامله:" else "Risk %:"
+                            },
+                            color = if (isGold && selectedRiskPct > spec.beginnerMaxRiskPct) Amber300 else Slate300,
+                            fontSize = 11.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                        Text(
+                            text = "R:R $rrStr • $${String.format(Locale.US, "%.1f", riskAmount)}",
+                            color = Amber300,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0.25f, 0.5f, 1.0f, 2.0f).forEach { r ->
+                            val isSel = kotlin.math.abs(selectedRiskPct - r) < 0.05f
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSel) Blue600.copy(alpha = 0.5f) else Color(0x18FFFFFF))
+                                    .border(1.dp, if (isSel) Cyan400 else Color(0x22FFFFFF), RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        manualLotEdited = false
+                                        selectedRiskPct = r
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text("$r%", color = if (isSel) Cyan300 else Slate300, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                            }
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (!preferMt5) Blue600.copy(alpha = 0.35f) else Color(0x15FFFFFF))
-                                .border(1.dp, if (!preferMt5) Blue400 else Color(0x25FFFFFF), RoundedCornerShape(10.dp))
-                                .clickable { preferMt5 = false }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "MetaTrader 4 (MT4)",
-                                color = if (!preferMt5) Slate50 else Slate400,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
+                    }
+                }
+
+                if (isGold && autoLotCalc.isUnderMinLot) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Amber500.copy(alpha = 0.16f))
+                            .border(1.dp, Amber400.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = if (isFa) "⚠️ حجم ریسک دقیق طلا (${String.format(Locale.US, "%.3f", autoLotCalc.exactLots)} لات) کمتر از حداقل ۰.۰۱ لات بروکر است. با ۰.۰۱ لات (۱ انس)، ریسک واقعی حدود $${String.format(Locale.US, "%.1f", autoLotCalc.actualRiskAtMinLotUsd)} می‌شود."
+                            else "⚠️ Exact Gold risk size (${String.format(Locale.US, "%.3f", autoLotCalc.exactLots)} lots) is below 0.01 min lot. 0.01 lot (1 oz) risks ~$${String.format(Locale.US, "%.1f", autoLotCalc.actualRiskAtMinLotUsd)}.",
+                            color = Amber300,
+                            fontSize = 11.sp,
+                            fontFamily = VazirmatnFontFamily,
+                            lineHeight = 16.sp
+                        )
                     }
                 }
 
@@ -1171,112 +1699,370 @@ fun MetaTraderOrderConfirmationDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            if (isFa) "حجم معامله (Lot Size):" else "Trade Volume (Lot):",
+                            if (isFa) if (isGold) "حجم لات (۱۰۰ انس = ۱ لات):" else "حجم لات معامله:" else "Lot Size:",
                             color = Slate300,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = VazirmatnFontFamily
                         )
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            // Minus button
-                            Box(
+                            IconButton(
+                                onClick = {
+                                    manualLotEdited = true
+                                    if (lotSize > 0.015) lotSize = ((lotSize - 0.01) * 100).roundToInt() / 100.0
+                                },
                                 modifier = Modifier
-                                    .size(26.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .size(34.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(Color(0x25FFFFFF))
-                                    .clickable {
-                                        if (lotSize > 0.015) lotSize = ((lotSize - 0.01) * 100).roundToInt() / 100.0
-                                    },
-                                contentAlignment = Alignment.Center
                             ) {
                                 Text("-", color = Slate100, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
-                            // Lot display
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(Color(0x18000000))
                                     .border(1.dp, Blue400.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 10.dp, vertical = 3.dp)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
-                                    String.format(Locale.US, "%.2f Lot", lotSize),
+                                    if (isGold) String.format(Locale.US, "%.2f Lot (%.0foz)", lotSize, lotSize * 100.0)
+                                    else String.format(Locale.US, "%.2f Lot", lotSize),
                                     color = Amber300,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
-                            // Plus button
-                            Box(
+                            IconButton(
+                                onClick = {
+                                    manualLotEdited = true
+                                    if (lotSize < 50.0) lotSize = ((lotSize + 0.01) * 100).roundToInt() / 100.0
+                                },
                                 modifier = Modifier
-                                    .size(26.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .size(34.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(Color(0x25FFFFFF))
-                                    .clickable {
-                                        if (lotSize < 5.0) lotSize = ((lotSize + 0.01) * 100).roundToInt() / 100.0
-                                    },
-                                contentAlignment = Alignment.Center
                             ) {
                                 Text("+", color = Slate100, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
 
-                    // Quick Lot chips
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(0.01, 0.02, 0.05, 0.10, 0.25, 0.50, 1.00).forEach { preset ->
+                        listOf(0.01, 0.02, 0.05, 0.10, 0.25, 0.50).forEach { preset ->
                             val isSel = kotlin.math.abs(lotSize - preset) < 0.005
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (isSel) Amber400.copy(alpha = 0.25f) else Color(0x12FFFFFF))
                                     .border(1.dp, if (isSel) Amber400 else Color(0x1FFFFFFF), RoundedCornerShape(6.dp))
-                                    .clickable { lotSize = preset }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .clickable {
+                                        manualLotEdited = true
+                                        lotSize = preset
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
                             ) {
-                                Text(
-                                    String.format(Locale.US, "%.2f", preset),
-                                    color = if (isSel) Amber300 else Slate400,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                                Text(String.format(Locale.US, "%.2f", preset), color = if (isSel) Amber300 else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                             }
                         }
                     }
                 }
 
-                // Help/Info note
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x183B82F6))
-                        .border(0.8.dp, Blue400.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                        .padding(8.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("💡", fontSize = 12.sp)
-                        Text(
-                            if (isFa) "با لمس دکمه زیر، اپلیکیشن متاتریدر مستقیماً باز شده و مقادیر قیمت، حد ضرر و تارگت در کلیپ‌بورد کپی می‌شوند."
-                            else "MetaTrader app will open directly with your parameters populated and copied to clipboard.",
-                            color = Blue300,
-                            fontSize = 9.5.sp,
-                            fontFamily = VazirmatnFontFamily,
-                            lineHeight = 14.sp
-                        )
+                // Secondary Collapsible MT5 Assist (Honest copy chips + installed-only launch + MQL5 EA webhook)
+                if (!isIrt) {
+                    val mtSymbol = formatMtBrokerSymbol(request.symbol, brokerSuffix)
+                    val lotStr = String.format(Locale.US, "%.2f", lotSize)
+                    val entryFmtClean = String.format(Locale.US, if (entryVal < 1.0) "%.4f" else "%.2f", entryVal)
+                    val slFmtClean = String.format(Locale.US, if (slVal < 1.0) "%.4f" else "%.2f", slVal)
+                    val tpFmtClean = String.format(Locale.US, if (tp1Val < 1.0) "%.4f" else "%.2f", tp1Val)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x143B82F6))
+                            .border(1.dp, Blue400.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showMt5Assist = !showMt5Assist },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isFa) "کمک‌یار متاتریدر ۵ و وب‌هوک EA (اختیاری)" else "MetaTrader 5 Assist & EA Webhook (Optional)",
+                                color = Blue300,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = VazirmatnFontFamily
+                            )
+                            Icon(
+                                imageVector = if (showMt5Assist) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                contentDescription = if (isFa) "باز و بسته کردن کمک‌یار متاتریدر" else "Toggle MT5 Assist",
+                                tint = Blue300,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showMt5Assist) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = if (isFa) "نکته صادقانه: اپلیکیشن موبایل متاتریدر اجازه پرکردن خودکار فیلدهای ورود/SL/TP از بیرون را نمی‌دهد. با لمس هر مقدار آن را کپی کنید یا از وب‌هوک اکسپرت (MQL5) استفاده نمایید."
+                                    else "Note: MetaQuotes mobile app blocks third-party pre-filling of order fields. Use 1-tap copy chips below or dispatch JSON to an MQL5 EA webhook.",
+                                    color = Slate300,
+                                    fontSize = 11.sp,
+                                    fontFamily = VazirmatnFontFamily,
+                                    lineHeight = 16.sp
+                                )
+
+                                // Platform + Broker Suffix
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(true to "MT5", false to "MT4").forEach { (m5, lbl) ->
+                                        val isSel = preferMt5 == m5
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isSel) Blue600.copy(alpha = 0.4f) else Color(0x14FFFFFF))
+                                                .border(1.dp, if (isSel) Blue400 else Color(0x22FFFFFF), RoundedCornerShape(6.dp))
+                                                .clickable { preferMt5 = m5 }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(lbl, color = if (isSel) Color.White else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                    listOf("" to "Std", "m" to "m", ".a" to ".a", "-ECN" to "-ECN").forEach { (sfx, lbl) ->
+                                        val isSel = brokerSuffix == sfx
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isSel) Cyan500.copy(alpha = 0.25f) else Color(0x12FFFFFF))
+                                                .border(1.dp, if (isSel) Cyan400 else Color(0x1FFFFFFF), RoundedCornerShape(6.dp))
+                                                .clickable { brokerSuffix = sfx }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(lbl, color = if (isSel) Cyan300 else Slate300, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                }
+
+                                // 1-tap individual copy chips
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        (if (isFa) "کپی نماد" else "Symbol") to mtSymbol,
+                                        "Entry" to entryFmtClean,
+                                        "SL" to slFmtClean,
+                                        "TP" to tpFmtClean,
+                                        "Lot" to lotStr
+                                    ).forEach { (chipTitle, copyVal) ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color(0x1EFFFFFF))
+                                                .border(1.dp, Blue400.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    copyToClipboard(context, chipTitle, copyVal)
+                                                    mtInstalledNotice = if (isFa) "مقدار «$copyVal» در حافظه کپی شد." else "Copied $copyVal"
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("$chipTitle: $copyVal", color = Slate100, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                }
+
+                                // Launch ONLY if installed
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val updatedReq = request.copy(
+                                                direction = direction,
+                                                suggestedOrderType = orderType,
+                                                entryPriceValue = entryVal,
+                                                stopLossValue = slVal,
+                                                tp1Value = tp1Val
+                                            )
+                                            val opened = launchMetaTraderOrder(
+                                                context = context,
+                                                request = updatedReq,
+                                                lotSize = lotSize,
+                                                preferMt5 = preferMt5,
+                                                symbolSuffix = brokerSuffix,
+                                                onlyIfInstalled = true
+                                            )
+                                            mtInstalledNotice = if (opened) {
+                                                if (isFa) "مقادیر کپی شد و اپ متاتریدر باز شد." else "Copied summary & opened MetaTrader."
+                                            } else {
+                                                if (isFa) "همه مقادیر کپی شد، اما اپلیکیشن متاتریدر روی گوشی نصب نیست." else "Summary copied, but MetaTrader app is not installed."
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, Blue400.copy(alpha = 0.6f)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            if (isFa) "کپی و باز کردن MT5" else "Copy & Open MT5",
+                                            color = Blue300,
+                                            fontSize = 11.sp,
+                                            fontFamily = VazirmatnFontFamily
+                                        )
+                                    }
+                                    if (mtInstalledNotice?.contains("نصب نیست") == true || mtInstalledNotice?.contains("not installed") == true) {
+                                        OutlinedButton(
+                                            onClick = { openMetaTraderStore(context, preferMt5) },
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = androidx.compose.foundation.BorderStroke(1.dp, Amber400.copy(alpha = 0.6f))
+                                        ) {
+                                            Text(if (isFa) "نصب از استور" else "Store", color = Amber300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                        }
+                                    }
+                                }
+
+                                if (mtInstalledNotice != null) {
+                                    Text(mtInstalledNotice!!, color = Cyan300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                }
+
+                                // Optional MQL5 EA Webhook Bridge
+                                if (onSendWebhook != null) {
+                                    Text(
+                                        if (isFa) "آدرس وب‌هوک اکسپرت متاتریدر (MQL5 EA Bridge):" else "Optional MQL5 EA Webhook URL:",
+                                        color = Slate400,
+                                        fontSize = 11.sp,
+                                        fontFamily = VazirmatnFontFamily
+                                    )
+                                    BasicTextField(
+                                        value = webhookUrl,
+                                        onValueChange = { webhookUrl = it },
+                                        textStyle = TextStyle(color = Slate100, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color(0xFF0F172A))
+                                            .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                                        decorationBox = { inner ->
+                                            if (webhookUrl.isEmpty()) {
+                                                Text("https://your-ea-bridge.example/order", color = Slate500, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                            }
+                                            inner()
+                                        }
+                                    )
+                                    Button(
+                                        onClick = {
+                                            if (webhookUrl.isBlank()) {
+                                                webhookStatus = if (isFa) "ابتدا آدرس وب‌هوک را وارد کنید." else "Enter a webhook URL first."
+                                            } else {
+                                                isSendingWebhook = true
+                                                webhookStatus = null
+                                                val payload = """{"symbol":"$mtSymbol","action":"$direction","orderType":"$orderType","entry":$entryFmtClean,"sl":$slFmtClean,"tp":$tpFmtClean,"lots":$lotStr}"""
+                                                scope.launch {
+                                                    val res = onSendWebhook(webhookUrl, payload)
+                                                    isSendingWebhook = false
+                                                    webhookStatus = res.fold(
+                                                        onSuccess = { code -> if (isFa) "ارسال شد ($code)" else "Dispatched ($code)" },
+                                                        onFailure = { err -> err.message ?: "Error" }
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        enabled = !isSendingWebhook,
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Blue600),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            if (isSendingWebhook) (if (isFa) "در حال ارسال..." else "Sending...")
+                                            else (if (isFa) "ارسال JSON به وب‌هوک متاتریدر" else "Send JSON to MQL5 Webhook"),
+                                            fontSize = 11.sp,
+                                            color = Color.White,
+                                            fontFamily = VazirmatnFontFamily
+                                        )
+                                    }
+                                    if (webhookStatus != null) {
+                                        Text(webhookStatus!!, color = Amber300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                    }
+                                }
+
+                                // Direct AWS MT5 Bridge / MetaApi Cloud Execution inside Dialog when connected
+                                if (onSendMetaApiOrder != null && (bridgeConfig.hasMetaApiCredentials || bridgeConfig.hasSelfHostedBridge)) {
+                                    val isAwsRoute = bridgeConfig.hasSelfHostedBridge &&
+                                        (bridgeConfig.executionMode != com.example.network.MetaTraderExecutionMode.METAAPI || !bridgeConfig.hasMetaApiCredentials)
+                                    Button(
+                                        onClick = {
+                                            isSendingMetaApi = true
+                                            metaApiStatus = null
+                                            val isLimit = orderType.contains("LIMIT", ignoreCase = true)
+                                            scope.launch {
+                                                val res = onSendMetaApiOrder(
+                                                    request.symbol,
+                                                    direction,
+                                                    lotSize,
+                                                    entryVal,
+                                                    slVal,
+                                                    tp1Val,
+                                                    isLimit
+                                                )
+                                                isSendingMetaApi = false
+                                                metaApiStatus = res.fold(
+                                                    onSuccess = { tr ->
+                                                        if (isFa) "ثبت موفق در متاتریدر (#${tr.orderId ?: tr.stringCode})"
+                                                        else "Executed (#${tr.orderId ?: tr.stringCode})"
+                                                    },
+                                                    onFailure = { err -> err.message ?: "Bridge Error" }
+                                                )
+                                            }
+                                        },
+                                        enabled = !isSendingMetaApi && entryVal > 0.0 && slVal > 0.0 && tp1Val > 0.0,
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Emerald600),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            if (isSendingMetaApi) {
+                                                if (isFa) "در حال ارسال به متاتریدر..." else "Sending to MT5..."
+                                            } else if (isAwsRoute) {
+                                                if (isFa) "⚡ اجرای مستقیم در سرور AWS MT5" else "⚡ Execute Live via AWS MT5"
+                                            } else {
+                                                if (isFa) "⚡ اجرای مستقیم در حساب MetaApi" else "⚡ Execute Live via MetaApi"
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            fontFamily = VazirmatnFontFamily
+                                        )
+                                    }
+                                    if (metaApiStatus != null) {
+                                        Text(metaApiStatus!!, color = Emerald300, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                HorizontalDivider(color = Color(0x18FFFFFF))
+            }
 
-                // Bottom Buttons: Cancel & Confirm+Send
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = Color(0x18FFFFFF))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Primary In-App CTA (pinned outside scroll so always visible & clickable)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1291,25 +2077,35 @@ fun MetaTraderOrderConfirmationDialog(
                     }
 
                     Button(
-                        onClick = { onConfirmAndSend(lotSize, preferMt5) },
+                        onClick = {
+                            onConfirmAndSend(
+                                direction,
+                                orderType,
+                                entryVal,
+                                slVal,
+                                tp1Val,
+                                selectedRiskPct,
+                                lotSize,
+                                preferMt5,
+                                brokerSuffix
+                            )
+                        },
+                        enabled = entryVal > 0.0 && slVal > 0.0 && tp1Val > 0.0,
                         modifier = Modifier
                             .weight(2f)
                             .testTag("confirm_and_send_metatrader_button"),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (preferMt5) Blue600 else Emerald600,
+                            containerColor = if (isIrt) Amber500 else Emerald600,
                             contentColor = Color.White
                         )
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("📝", fontSize = 13.sp)
-                            Text(
-                                if (isFa) "تایید و ثبت آزمایشی (شبیه‌سازی)" else "Confirm Paper Trade",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                fontFamily = VazirmatnFontFamily
-                            )
-                        }
+                        Text(
+                            text = if (isFa) "ثبت آزمایشی در برنامه (ژورنال)" else "Confirm Paper Order (In-App)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.5.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
                     }
                 }
             }
@@ -1434,7 +2230,7 @@ fun FrostedBottomNavItem(
         }
         Text(
             text = label,
-            fontSize = 9.5.sp,
+            fontSize = 11.sp,
             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
             color = if (isSelected) IbkrTextPrimary else inactiveColor,
             fontFamily = VazirmatnFontFamily

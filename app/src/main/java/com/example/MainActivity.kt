@@ -7,16 +7,33 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.network.QuickExecutionStatus
 import com.example.ui.screens.*
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
@@ -85,6 +102,16 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
     val pendingOrderRequest by viewModel.pendingOrderRequest.collectAsState()
     val backtestLabState by viewModel.backtestLabState.collectAsState()
     val authorProfile by viewModel.authorProfile.collectAsState()
+    val dataFreshness by viewModel.dataFreshness.collectAsState()
+    val selectedExchangeSource by viewModel.selectedExchangeSource.collectAsState()
+    val symbolFeedErrors by viewModel.symbolFeedErrors.collectAsState()
+    val metaTraderBridgeConfig by viewModel.metaTraderBridgeConfig.collectAsState()
+    val showTwelveDataWarning = false
+    val quickExecutionStatus by viewModel.quickExecutionStatus.collectAsState()
+    val isVerifyingMetaApi by viewModel.isVerifyingMetaApi.collectAsState()
+    val metaApiVerificationNote by viewModel.metaApiVerificationNote.collectAsState()
+    val isVerifyingAwsBridge by viewModel.isVerifyingAwsBridge.collectAsState()
+    val awsVerificationNote by viewModel.awsVerificationNote.collectAsState()
     val context = LocalContext.current
 
     val candles by viewModel.candles.collectAsState()
@@ -114,7 +141,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
-        viewModel.loadAuthorProfile(context)
+        viewModel.attachContext(context)
     }
 
     LaunchedEffect(requestOpenFullscreen) {
@@ -184,6 +211,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                         isFa = isFa,
                         nobitexOrderBook = nobitexOrderBook,
                         nobitexMarkets = nobitexMarkets,
+                        dataFreshness = dataFreshness,
                         onOpenMenu = { scope.launch { drawerState.open() } },
                         onOpenThemeSwitcher = { showThemeDialog = true },
                         onOpenNobitexDepth = { showOrderBookDialog = true },
@@ -217,6 +245,12 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     selectedAsset = selectedAsset,
                                     serverPriority = serverPriority,
                                     isFa = isFa,
+                                    dataFreshness = dataFreshness,
+                                    nobitexOrderBook = nobitexOrderBook,
+                                    selectedExchangeSource = selectedExchangeSource,
+                                    symbolFeedErrors = symbolFeedErrors,
+                                    missingTwelveDataKey = showTwelveDataWarning,
+                                    onSelectExchangeSource = { viewModel.setExchangeSource(it) },
                                     onOpenAddCrypto = { showAddCryptoDialog = true },
                                     onSelectAsset = { viewModel.selectAsset(it) },
                                     onNavigateToChart = { sym ->
@@ -249,6 +283,14 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     isFa = isFa,
                                     chartEngineMode = chartEngineMode,
                                     watchlistSymbols = watchlistSymbols,
+                                    nobitexOrderBook = nobitexOrderBook,
+                                    nobitexMarkets = nobitexMarkets,
+                                    dataFreshness = dataFreshness,
+                                    selectedExchangeSource = selectedExchangeSource,
+                                    activeFeedError = symbolFeedErrors[selectedAsset],
+                                    missingTwelveDataKey = showTwelveDataWarning,
+                                    quickExecutionStatus = quickExecutionStatus,
+                                    onSelectExchangeSource = { viewModel.setExchangeSource(it) },
                                     onToggleChartEngine = { viewModel.setChartEngineMode(it) },
                                     activeOpportunity = activeChartOpportunity,
                                     isExternalFullscreen = isFullscreenChart,
@@ -262,7 +304,12 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     onCloseFullscreen = { isFullscreenChart = false },
                                     onOpenRiskCalculator = { opp -> viewModel.openRiskCalculator(opp) },
                                     onOpenExecuteDialog = { showOrderDialog = true },
-                                    onSendOrder = { opp -> viewModel.requestOrderFromOpportunity(opp) }
+                                    onOpenOrderBook = { sym ->
+                                        viewModel.selectAsset(sym)
+                                        showOrderBookDialog = true
+                                    },
+                                    onSendOrder = { opp -> viewModel.requestOrderFromOpportunity(opp) },
+                                    onQuickExecute = { opp -> viewModel.quickExecuteOpportunity(opp, context) }
                                 )
                             }
                             "SCANNER" -> {
@@ -273,11 +320,16 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     selectedDirection = scannerDirectionFilter,
                                     auditStatus = scannerAuditStatus,
                                     isFa = isFa,
+                                    selectedExchangeSource = selectedExchangeSource,
+                                    goldFeedError = symbolFeedErrors["XAU/USD"],
+                                    missingTwelveDataKey = showTwelveDataWarning,
+                                    quickExecutionStatus = quickExecutionStatus,
                                     onSelectTimeframe = { viewModel.setScannerTimeframe(it) },
                                     onSelectDirection = { viewModel.setScannerDirectionFilter(it) },
                                     onRescan = { viewModel.runSmartScanner() },
                                     onOpenRiskCalculator = { opp -> viewModel.openRiskCalculator(opp) },
                                     onSendOrder = { opp -> viewModel.requestOrderFromOpportunity(opp) },
+                                    onQuickExecute = { opp -> viewModel.quickExecuteOpportunity(opp, context) },
                                     onOpenBacktestLab = { sym, tf ->
                                         backtestInitSymbol = if (sym.contains("IRT")) "BTC" else sym
                                         backtestInitTf = tf
@@ -295,6 +347,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     trades = trades,
                                     params = params,
                                     isFa = isFa,
+                                    liveMarkets = nobitexMarkets,
                                     onCloseTrade = { id, asWin ->
                                         viewModel.closeTrade(id, asWin)
                                         userMessage = if (isFa) {
@@ -318,6 +371,15 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     authorProfile = authorProfile,
                                     selectedSubSection = moreSubSection,
                                     isFa = isFa,
+                                    dataFreshness = dataFreshness,
+                                    bridgeConfig = metaTraderBridgeConfig,
+                                    isVerifyingMetaApi = isVerifyingMetaApi,
+                                    metaApiVerificationNote = metaApiVerificationNote,
+                                    isVerifyingAwsBridge = isVerifyingAwsBridge,
+                                    awsVerificationNote = awsVerificationNote,
+                                    onSaveBridgeConfig = { viewModel.saveMetaTraderBridgeConfig(it) },
+                                    onVerifyMetaApi = { tok, accId -> viewModel.verifyAndSaveMetaApiConnection(tok, accId) },
+                                    onVerifyAwsBridge = { url, sec -> viewModel.verifyAndSaveAwsBridge(url, sec) },
                                     onSelectSubSection = { moreSubSection = it },
                                     onSelectTheme = { preset ->
                                         viewModel.setThemePreset(preset)
@@ -338,6 +400,116 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                         userMessage = if (isFa) "آمار معاملات بازنشانی شد." else "Journal & statistics reset."
                                     }
                                 )
+                            }
+                        }
+                    }
+
+                    // Non-blocking 1-Tap Quick Execution Feedback Banner
+                    AnimatedVisibility(
+                        visible = quickExecutionStatus !is QuickExecutionStatus.Idle,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 14.dp, vertical = 84.dp)
+                    ) {
+                        val status = quickExecutionStatus
+                        val borderColor = when (status) {
+                            is QuickExecutionStatus.Sending -> Cyan400
+                            is QuickExecutionStatus.Success -> AppBullish
+                            is QuickExecutionStatus.Error -> AppBearish
+                            else -> AppBorder
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(AppSurface.copy(alpha = 0.96f))
+                                .border(1.2.dp, borderColor, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("quick_execution_status_banner"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            when (status) {
+                                is QuickExecutionStatus.Sending -> {
+                                    CircularProgressIndicator(color = Cyan400, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Text(
+                                        text = if (isFa) "در حال ارسال فوری ${status.symbol} (${status.direction}) به ${status.channelLabel}..."
+                                        else "Executing ${status.symbol} (${status.direction}) via ${status.channelLabel}...",
+                                        color = AppText,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = VazirmatnFontFamily,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                is QuickExecutionStatus.Success -> {
+                                    Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = AppBullish, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = status.message,
+                                        color = AppText,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        fontFamily = VazirmatnFontFamily,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!metaTraderBridgeConfig.hasMetaApiCredentials && !metaTraderBridgeConfig.hasWebhookUrl) {
+                                        Text(
+                                            text = if (isFa) "اتصال خودکار" else "Auto Bridge",
+                                            color = Cyan300,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = VazirmatnFontFamily,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    viewModel.clearQuickExecutionStatus()
+                                                    moreSubSection = "PARAMS"
+                                                    currentTab = "MORE"
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.clearQuickExecutionStatus() },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = if (isFa) "بستن پیام" else "Dismiss", tint = AppTextSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                is QuickExecutionStatus.Error -> {
+                                    Icon(Icons.Filled.Warning, contentDescription = null, tint = AppBearish, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = status.message,
+                                        color = AppText,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        fontFamily = VazirmatnFontFamily,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (status.needsBridgeSetup) {
+                                        Text(
+                                            text = if (isFa) "تنظیم پل MT5" else "Setup Bridge",
+                                            color = Cyan300,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = VazirmatnFontFamily,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    viewModel.clearQuickExecutionStatus()
+                                                    moreSubSection = "PARAMS"
+                                                    currentTab = "MORE"
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.clearQuickExecutionStatus() },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = if (isFa) "بستن خطا" else "Dismiss", tint = AppTextSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                else -> {}
                             }
                         }
                     }
@@ -382,7 +554,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
             BacktestLabDialog(
                 initialSymbol = backtestInitSymbol,
                 initialTimeframe = backtestInitTf,
-                watchlistSymbols = watchlistSymbols.filter { !it.contains("IRT") }.ifEmpty { listOf("BTC", "ETH", "SOL", "TON", "DOGE") },
+                watchlistSymbols = watchlistSymbols.filter { !it.contains("IRT") }.ifEmpty { listOf("XAU/USD", "BTC", "ETH", "PAXG", "SOL") },
                 currentParams = params,
                 backtestState = backtestLabState,
                 isFa = isFa,
@@ -396,6 +568,9 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                         targetRr = rr,
                         directionFilter = dir
                     )
+                },
+                onCancelBacktest = {
+                    viewModel.clearBacktestLabState()
                 },
                 onApplyParams = { atrMult, tf ->
                     viewModel.setAtrMultiplier(atrMult)
@@ -434,19 +609,35 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                 advisorSetup = advisorSetup,
                 isFa = isFa,
                 onDismiss = { showOrderDialog = false },
-                onConfirmOrder = {
+                onConfirmOrder = { dir, entryStr, slStr, tpStr, riskPct, lot ->
                     showOrderDialog = false
+                    fun parseNum(s: String): Double =
+                        s.replace("$", "").replace("تومان", "").replace("ت", "").replace(",", "").trim().toDoubleOrNull() ?: 0.0
+                    val e = parseNum(entryStr)
+                    val s = parseNum(slStr)
+                    val t = parseNum(tpStr)
+                    val stopDist = kotlin.math.abs(e - s)
+                    val rrStr = if (stopDist > 0.0) {
+                        String.format(java.util.Locale.US, "1:%.2f", kotlin.math.abs(t - e) / stopDist)
+                    } else advisorSetup?.riskReward?.takeIf { it != "--" }
+
                     val newTrade = viewModel.executeTrade(
                         symbol = selectedAsset,
-                        direction = advisorSetup?.type ?: "LONG",
-                        entryPrice = price,
-                        riskPercent = params.riskPerTradePercent,
+                        direction = dir,
+                        entryPrice = entryStr,
+                        riskPercent = riskPct,
                         balance = params.accountBalance,
-                        customSl = advisorSetup?.stopLoss?.takeIf { !it.contains("Calculating") && !it.contains("محاسبه") && it != "--" },
-                        customTp = advisorSetup?.tp1?.takeIf { it != "--" },
-                        customRiskReward = advisorSetup?.riskReward?.takeIf { it != "--" }
+                        customSl = slStr,
+                        customTp = tpStr,
+                        customRiskReward = rrStr,
+                        lotSize = lot,
+                        platform = "In-App Paper"
                     )
-                    userMessage = if (isFa) "معامله آزمایشی (شبیه‌سازی) ${newTrade.id} در ژورنال ثبت شد!" else "Paper trade ${newTrade.id} recorded in simulation journal!"
+                    userMessage = if (isFa) {
+                        "معامله آزمایشی ${newTrade.id} (${newTrade.symbol} • $dir) با موفقیت در ژورنال ثبت شد."
+                    } else {
+                        "Paper trade ${newTrade.id} (${newTrade.symbol} • $dir) recorded in simulation journal."
+                    }
                 }
             )
         }
@@ -463,27 +654,64 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
         }
 
         pendingOrderRequest?.let { req ->
+            val guardrails = remember(req, trades, params) {
+                viewModel.evaluateOrderGuardrails(req.symbol, req.direction)
+            }
+            val liquidity = remember(req, nobitexOrderBook) {
+                viewModel.checkCurrentOrderBookLiquidity()
+            }
             MetaTraderOrderConfirmationDialog(
                 request = req,
                 isFa = isFa,
+                accountBalance = params.accountBalance,
+                riskPercent = params.riskPerTradePercent,
+                guardrailResult = guardrails,
+                liquidityResult = liquidity,
+                bridgeConfig = metaTraderBridgeConfig,
+                onSendMetaApiOrder = { sym, dir, lot, e, sl, tp1, isLim ->
+                    viewModel.executeViaMetaApiOrder(
+                        symbol = sym,
+                        direction = dir,
+                        volumeLots = lot,
+                        entryPrice = e,
+                        stopLoss = sl,
+                        takeProfit = tp1,
+                        isLimitOrder = isLim,
+                        comment = "Dialog ${req.playbook}"
+                    )
+                },
+                onSendWebhook = { url, json -> viewModel.dispatchMql5Webhook(url, json) },
                 onDismiss = { viewModel.closeOrderConfirmation() },
-                onConfirmAndSend = { lotSize, preferMt5 ->
+                onConfirmAndSend = { dir, orderType, entryVal, slVal, tp1Val, riskPct, lotSize, _, _ ->
                     viewModel.closeOrderConfirmation()
-                    launchMetaTraderOrder(context, req, lotSize, preferMt5)
+                    val isIrt = req.symbol.contains("IRT", ignoreCase = true)
+                    fun fmtOut(v: Double): String = when {
+                        isIrt -> String.format(java.util.Locale.US, "%,.0f تومان", v)
+                        v < 1.0 -> String.format(java.util.Locale.US, "$%.4f", v)
+                        else -> String.format(java.util.Locale.US, "$%,.2f", v)
+                    }
+                    val stopDist = kotlin.math.abs(entryVal - slVal)
+                    val rrStr = if (stopDist > 0.0) {
+                        String.format(java.util.Locale.US, "1:%.2f", kotlin.math.abs(tp1Val - entryVal) / stopDist)
+                    } else req.riskReward
+
                     val newTrade = viewModel.executeTrade(
                         symbol = req.symbol,
-                        direction = req.direction,
-                        entryPrice = req.entryPrice,
-                        customSl = req.stopLoss,
-                        customTp = req.tp1,
-                        customRiskReward = req.riskReward,
+                        direction = dir,
+                        entryPrice = fmtOut(entryVal),
+                        riskPercent = riskPct,
+                        balance = params.accountBalance,
+                        customSl = fmtOut(slVal),
+                        customTp = fmtOut(tp1Val),
+                        customRiskReward = rrStr,
                         lotSize = lotSize,
-                        platform = if (preferMt5) "MetaTrader 5" else "MetaTrader 4"
+                        platform = if (isIrt) "Simulation (IRT)" else "In-App Paper ($orderType)"
                     )
-                    userMessage = if (isFa)
-                        "معامله آزمایشی ${newTrade.id} (${req.symbol}) در ژورنال شبیه‌سازی ثبت شد و پارامترها در کلیپ‌بورد کپی شدند."
-                    else
-                        "Paper trade ${newTrade.id} (${req.symbol}) recorded in simulation journal! Parameters copied to clipboard."
+                    userMessage = if (isFa) {
+                        "معامله آزمایشی ${newTrade.id} (${req.symbol} • $dir) با موفقیت در ژورنال داخلی ثبت شد."
+                    } else {
+                        "Paper trade ${newTrade.id} (${req.symbol} • $dir) recorded in your in-app journal."
+                    }
                 }
             )
         }

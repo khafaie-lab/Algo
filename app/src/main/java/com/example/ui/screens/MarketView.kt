@@ -28,14 +28,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.NobitexMarketItem
+import com.example.NobitexOrderBook
+import com.example.network.DataFreshnessState
+import com.example.network.ExchangeSource
+import com.example.network.FreshnessStatus
+import com.example.quant.QuantScannerEngine
 import com.example.ui.theme.*
 import java.text.NumberFormat
 import java.util.Locale
 
 /**
- * Watchlist View matching IBKR Mobile Screenshot 5.
- * Features institutional tabular headers, expandable items with Bid (blue) and Ask (red),
- * mini sparkline chart, and Today H/L metrics.
+ * Watchlist View matching IBKR institutional tabular style.
+ * Displays a global Exchange Source selector, Gold session status, live Data Freshness banner,
+ * real 24H High/Low and OrderBook Spread, and explicit unavailability warnings without fabricated fallbacks.
  */
 @Composable
 fun MarketView(
@@ -43,6 +48,12 @@ fun MarketView(
     selectedAsset: String,
     serverPriority: String,
     isFa: Boolean,
+    dataFreshness: DataFreshnessState = DataFreshnessState(),
+    nobitexOrderBook: NobitexOrderBook? = null,
+    selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
+    symbolFeedErrors: Map<String, String> = emptyMap(),
+    missingTwelveDataKey: Boolean = false,
+    onSelectExchangeSource: (ExchangeSource) -> Unit = {},
     onOpenAddCrypto: () -> Unit = {},
     onSelectAsset: (String) -> Unit,
     onNavigateToChart: (String) -> Unit,
@@ -50,8 +61,13 @@ fun MarketView(
     onQuickOrder: (String) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    var selectedListTab by remember { mutableStateOf("Favorites") } // Favorites, Crypto, Toman
-    var expandedSymbol by remember { mutableStateOf<String?>("BTC") } // Default first item expanded like screenshot
+    var selectedListTab by remember { mutableStateOf("Favorites") } // Favorites, Gold, Crypto, Toman
+    var expandedSymbol by remember { mutableStateOf<String?>("XAU/USD") }
+    val goldSession = remember(markets) { QuantScannerEngine.evaluateGoldSession() }
+
+    val usdtTomanRate = remember(markets) {
+        markets.find { it.symbol == "USDT/IRT" }?.priceToman ?: 0.0
+    }
 
     val filteredMarkets = remember(markets, searchQuery, selectedListTab) {
         markets.filter { item ->
@@ -60,7 +76,8 @@ fun MarketView(
                 item.nameFa.contains(searchQuery, ignoreCase = true) ||
                 item.nameEn.contains(searchQuery, ignoreCase = true)
             val matchTab = when (selectedListTab) {
-                "Crypto" -> !item.symbol.contains("IRT")
+                "Gold" -> item.symbol.contains("XAU", ignoreCase = true) || item.symbol.equals("PAXG", ignoreCase = true)
+                "Crypto" -> !item.symbol.contains("IRT") && !item.symbol.contains("XAU", ignoreCase = true)
                 "Toman" -> item.symbol.contains("IRT") || item.priceToman > 0.0
                 else -> true
             }
@@ -77,7 +94,183 @@ fun MarketView(
     ) {
         Spacer(modifier = Modifier.height(2.dp))
 
-        // 1. IBKR Watchlist Sub-Tabs (+, Favorites, Crypto, Toman)
+        // 0. Live Data Freshness & Feed Status Banner
+        val freshColor = when (dataFreshness.status) {
+            FreshnessStatus.LIVE -> IbkrGreen
+            FreshnessStatus.STALE -> Amber400
+            FreshnessStatus.OFFLINE -> IbkrRed
+        }
+        val minsOld = dataFreshness.minutesOld()
+        val freshText = when (dataFreshness.status) {
+            FreshnessStatus.LIVE -> if (isFa) {
+                "فید زنده متصل • ${dataFreshness.source} (${dataFreshness.lastUpdatedLabel})"
+            } else {
+                "Live Feed • ${dataFreshness.source} (${dataFreshness.lastUpdatedLabel})"
+            }
+            FreshnessStatus.STALE -> if (isFa) {
+                "داده قدیمی (${minsOld.coerceAtLeast(1)} دقیقه پیش) • ${dataFreshness.source}"
+            } else {
+                "Stale Data (${minsOld.coerceAtLeast(1)}m ago) • ${dataFreshness.source}"
+            }
+            FreshnessStatus.OFFLINE -> if (isFa) {
+                "عدم دریافت فید زنده • ${dataFreshness.errorDetail.ifBlank { serverPriority }}"
+            } else {
+                "Unavailable / Offline • ${dataFreshness.errorDetail.ifBlank { "No live exchange feed" }}"
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(freshColor.copy(alpha = 0.12f))
+                .border(1.dp, freshColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(freshColor)
+            )
+            Text(
+                text = freshText,
+                color = freshColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = VazirmatnFontFamily
+            )
+        }
+
+        // 0.1 Global Exchange Source Selector Bar (governs Watchlist, Chart, Scanner & Backtest)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(IbkrSurface)
+                .border(1.dp, IbkrBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isFa) "منبع داده قیمت، چارت و اسکنر:" else "Global Exchange Feed:",
+                    color = IbkrTextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = VazirmatnFontFamily
+                )
+                Text(
+                    text = if (isFa) selectedExchangeSource.labelFa else selectedExchangeSource.labelEn,
+                    color = IbkrBid,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = VazirmatnFontFamily
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ExchangeSource.entries.filter { it != ExchangeSource.TWELVE_DATA }.forEach { source ->
+                    val isSel = selectedExchangeSource == source
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("exchange_chip_${source.name.lowercase()}")
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isSel) IbkrBid.copy(alpha = 0.22f) else IbkrSurfaceVariant)
+                            .border(1.dp, if (isSel) IbkrBid else IbkrBorder, RoundedCornerShape(8.dp))
+                            .clickable { onSelectExchangeSource(source) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isFa) source.labelFa else source.labelEn,
+                            color = if (isSel) IbkrTextPrimary else IbkrTextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
+                }
+            }
+        }
+
+        // 0.2 Gold Market Session Status Pill
+        val goldSessionColor = when (goldSession.status) {
+            QuantScannerEngine.GoldSessionStatus.LONDON_NY_OVERLAP -> Amber400
+            QuantScannerEngine.GoldSessionStatus.LONDON,
+            QuantScannerEngine.GoldSessionStatus.NEW_YORK -> IbkrGreen
+            QuantScannerEngine.GoldSessionStatus.ASIA_LOW_LIQ -> IbkrBid
+            QuantScannerEngine.GoldSessionStatus.WEEKEND_CLOSED -> IbkrRed
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(goldSessionColor.copy(alpha = 0.10f))
+                .border(1.dp, goldSessionColor.copy(alpha = 0.40f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isFa) "اونس طلا (XAU/USD): ${goldSession.labelFa}" else "Gold Session: ${goldSession.labelEn}",
+                color = goldSessionColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = VazirmatnFontFamily,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (isFa) "ریسک تازه‌کار ≤ ۰.۵٪" else "Risk Cap 0.5%",
+                color = IbkrTextSecondary,
+                fontSize = 11.sp,
+                fontFamily = VazirmatnFontFamily
+            )
+        }
+
+        // 0.3 Pinned Exchange Symbol Error Banners (TwelveData warning removed for keyless Gold)
+
+        if (symbolFeedErrors.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(IbkrRed.copy(alpha = 0.10f))
+                    .border(1.dp, IbkrRed.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = if (isFa) "هشدار دریافت داده از منبع انتخابی (${selectedExchangeSource.labelFa}):"
+                    else "Feed Unavailable on ${selectedExchangeSource.labelEn}:",
+                    color = IbkrRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = VazirmatnFontFamily
+                )
+                symbolFeedErrors.entries.take(4).forEach { (sym, msg) ->
+                    Text(
+                        text = "• $sym: $msg",
+                        color = IbkrTextPrimary,
+                        fontSize = 11.sp,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                }
+            }
+        }
+
+        // 1. IBKR Watchlist Sub-Tabs (+, Favorites, Gold, Crypto, Toman)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -87,7 +280,8 @@ fun MarketView(
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .minimumInteractiveComponentSize()
+                    .size(38.dp)
                     .testTag("add_watchlist_symbol_button")
                     .clip(RoundedCornerShape(8.dp))
                     .background(IbkrBidBg)
@@ -97,14 +291,15 @@ fun MarketView(
             ) {
                 Icon(
                     Icons.Filled.Add,
-                    contentDescription = if (isFa) "افزودن ارز دیجیتال" else "Add Symbol",
+                    contentDescription = if (isFa) "افزودن ارز یا اونس طلا" else "Add Symbol",
                     tint = IbkrBid,
                     modifier = Modifier.size(18.dp)
                 )
             }
 
             listOf(
-                "Favorites" to (if (isFa) "منتخب‌ها" else "Favorites"),
+                "Favorites" to (if (isFa) "همه منتخب‌ها" else "Favorites"),
+                "Gold" to (if (isFa) "اونس طلا" else "Gold (XAU)"),
                 "Crypto" to (if (isFa) "ارزهای دیجیتال" else "Crypto (USDT)"),
                 "Toman" to (if (isFa) "بازار تومانی" else "Toman (IRT)")
             ).forEach { (tabKey, tabLabel) ->
@@ -112,7 +307,7 @@ fun MarketView(
                 Column(
                     modifier = Modifier
                         .clickable { selectedListTab = tabKey }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -133,7 +328,7 @@ fun MarketView(
             }
         }
 
-        // 2. Table Column Header Row (Screenshot 5: Instrument, Last, Change, Change %, Volume)
+        // 2. Table Column Header Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -143,286 +338,344 @@ fun MarketView(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (isFa) "نماد (Instrument)" else "Instrument",
+                text = if (isFa) "نماد" else "Instrument",
                 color = IbkrTextSecondary,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = VazirmatnFontFamily,
                 modifier = Modifier.weight(2.0f)
             )
             Text(
                 text = if (isFa) "آخرین" else "Last",
                 color = IbkrTextSecondary,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = VazirmatnFontFamily,
                 modifier = Modifier.weight(1.5f),
                 textAlign = androidx.compose.ui.text.style.TextAlign.End
             )
             Text(
                 text = if (isFa) "تغییر" else "Change",
                 color = IbkrTextSecondary,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = VazirmatnFontFamily,
                 modifier = Modifier.weight(1.2f),
                 textAlign = androidx.compose.ui.text.style.TextAlign.End
             )
             Text(
-                text = if (isFa) "تغییر %" else "Change %",
+                text = if (isFa) "تغییر %" else "Chg %",
                 color = IbkrTextSecondary,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = VazirmatnFontFamily,
                 modifier = Modifier.weight(1.3f),
                 textAlign = androidx.compose.ui.text.style.TextAlign.End
             )
         }
 
-        // 3. Table Rows
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp))
-                .border(1.dp, IbkrBorder, RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp)),
-            verticalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            filteredMarkets.forEach { item ->
-                val isExpanded = expandedSymbol == item.symbol
-                val isSelected = selectedAsset == item.symbol
-                val isPos = item.dayChange >= 0
-                val color = if (isPos) IbkrGreen else IbkrRed
-                val isToman = item.symbol.contains("IRT")
+        // 3. Table Rows (or Honest Empty/Offline Card)
+        if (filteredMarkets.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp))
+                    .background(IbkrSurface)
+                    .border(1.dp, IbkrBorder, RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp))
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (isFa) "داده‌ای برای این فیلتر از منبع «${selectedExchangeSource.labelFa}» دریافت نشد. منبع دیگری انتخاب کنید یا اتصال را بررسی نمایید."
+                    else "No live ticker data received from ${selectedExchangeSource.labelEn}. Try another source or check network.",
+                    color = IbkrTextSecondary,
+                    fontSize = 12.sp,
+                    fontFamily = VazirmatnFontFamily
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp))
+                    .border(1.dp, IbkrBorder, RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp)),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                filteredMarkets.forEach { item ->
+                    val isExpanded = expandedSymbol == item.symbol
+                    val isSelected = selectedAsset == item.symbol
+                    val isPos = item.dayChange >= 0
+                    val color = if (isPos) IbkrGreen else IbkrRed
+                    val isToman = item.symbol.contains("IRT")
 
-                val lastFormatted = if (isToman) {
-                    "${NumberFormat.getNumberInstance(Locale.US).format(item.priceToman.toLong())}"
-                } else {
-                    if (item.priceUsdt < 1.0) String.format(Locale.US, "%.4f", item.priceUsdt)
-                    else String.format(Locale.US, "%,.2f", item.priceUsdt)
-                }
+                    val lastFormatted = if (isToman) {
+                        NumberFormat.getNumberInstance(Locale.US).format(item.priceToman.toLong())
+                    } else {
+                        if (item.priceUsdt < 1.0) String.format(Locale.US, "%.4f", item.priceUsdt)
+                        else String.format(Locale.US, "%,.2f", item.priceUsdt)
+                    }
 
-                val changeFormatted = String.format(Locale.US, "%+.2f", item.dayChange * (if (isToman) item.priceToman else item.priceUsdt) * 0.01)
-                val pctFormatted = String.format(Locale.US, "%+.2f%%", item.dayChange)
+                    val changeFormatted = String.format(Locale.US, "%+.2f", item.dayChange * (if (isToman) item.priceToman else item.priceUsdt) * 0.01)
+                    val pctFormatted = String.format(Locale.US, "%+.2f%%", item.dayChange)
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(if (isSelected) IbkrBid.copy(alpha = 0.08f) else IbkrSurface)
-                        .clickable {
-                            onSelectAsset(item.symbol)
-                            expandedSymbol = if (isExpanded) null else item.symbol
-                        }
-                ) {
-                    // Main Compact Row
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .background(if (isSelected) IbkrBid.copy(alpha = 0.08f) else IbkrSurface)
+                            .clickable {
+                                onSelectAsset(item.symbol)
+                                expandedSymbol = if (isExpanded) null else item.symbol
+                            }
                     ) {
-                        // Instrument + Exchange tag
-                        Column(modifier = Modifier.weight(2.0f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        // Main Compact Row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(2.0f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = item.symbol,
+                                        color = IbkrTextPrimary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isSelected) IbkrBid else Color.Transparent)
+                                    )
+                                }
+                                val rowFeedLabel = when {
+                                    isToman -> "NOBITEX • IRT"
+                                    item.symbol.contains("XAU", ignoreCase = true) -> when (selectedExchangeSource) {
+                                        ExchangeSource.META_API -> "ARONMARKETS MT5 • oz"
+                                        ExchangeSource.TWELVE_DATA -> "TWELVE DATA • oz"
+                                        ExchangeSource.OKX -> "OKX GOLD • XAUT (24/7)"
+                                        ExchangeSource.BINANCE -> "BINANCE GOLD • PAXG (24/7)"
+                                        ExchangeSource.BYBIT -> "BYBIT GOLD • XAUT (24/7)"
+                                        ExchangeSource.KUCOIN -> "KUCOIN GOLD • PAXG (24/7)"
+                                        else -> if (isFa) "طلای ۲۴/۷ • XAUT/PAXG" else "GOLD 24/7 • XAUT/PAXG"
+                                    }
+                                    selectedExchangeSource == ExchangeSource.AUTO -> "GLOBAL SPOT • USDT"
+                                    else -> "${selectedExchangeSource.labelEn.uppercase()} • USDT"
+                                }
                                 Text(
-                                    text = item.symbol,
-                                    color = IbkrTextPrimary,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    text = rowFeedLabel,
+                                    color = if (item.symbol.contains("XAU", ignoreCase = true)) Amber400 else IbkrTextSecondary,
+                                    fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) IbkrBid else Color.Transparent)
-                                )
                             }
+
                             Text(
-                                text = if (isToman) "NOBITEX • IRT" else "BINANCE • USDT",
-                                color = IbkrTextSecondary,
-                                fontSize = 9.sp,
-                                fontFamily = FontFamily.Monospace
+                                text = lastFormatted,
+                                color = IbkrTextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1.5f),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.End
+                            )
+
+                            Text(
+                                text = changeFormatted,
+                                color = color,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1.2f),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.End
+                            )
+
+                            Text(
+                                text = pctFormatted,
+                                color = color,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1.3f),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.End
                             )
                         }
 
-                        // Last Price
-                        Text(
-                            text = lastFormatted,
-                            color = IbkrTextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1.5f),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End
-                        )
-
-                        // Change Value
-                        Text(
-                            text = changeFormatted,
-                            color = color,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1.2f),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End
-                        )
-
-                        // Change Percent
-                        Text(
-                            text = pctFormatted,
-                            color = color,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1.3f),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End
-                        )
-                    }
-
-                    // Expanded Details (Screenshot 5: Bid/Ask, Mini Sparkline, Today H/L, 52Wk H/L)
-                    AnimatedVisibility(
-                        visible = isExpanded,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IbkrSurfaceVariant)
-                                .border(1.dp, IbkrBorder.copy(alpha = 0.5f))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        // Expanded Details: Real 24h High / Low & Real OrderBook if active
+                        AnimatedVisibility(
+                            visible = isExpanded,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
                         ) {
-                            // Row A: IBKR Bid & Ask Boxes
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                // Blue BID Box
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(IbkrBidBg)
-                                        .border(1.dp, IbkrBid.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "BID 1.25 x $lastFormatted",
-                                        color = IbkrBid,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-
-                                // Red ASK Box
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(IbkrAskBg)
-                                        .border(1.dp, IbkrAsk.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "$lastFormatted x 0.85 ASK",
-                                        color = IbkrAsk,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
+                            val matchingOb = nobitexOrderBook?.takeIf {
+                                it.symbol.startsWith(item.symbol.substringBefore("/"), ignoreCase = true)
+                            }
+                            val highVal = when {
+                                isToman -> item.dayHighToman
+                                usdtTomanRate > 0.0 && item.dayHighToman > 0.0 -> item.dayHighToman / usdtTomanRate
+                                else -> item.priceUsdt
+                            }
+                            val lowVal = when {
+                                isToman -> item.dayLowToman
+                                usdtTomanRate > 0.0 && item.dayLowToman > 0.0 -> item.dayLowToman / usdtTomanRate
+                                else -> item.priceUsdt
+                            }
+                            fun fmtRange(v: Double): String = if (isToman) {
+                                NumberFormat.getNumberInstance(Locale.US).format(v.toLong())
+                            } else if (v < 1.0) {
+                                String.format(Locale.US, "%.4f", v)
+                            } else {
+                                String.format(Locale.US, "%,.2f", v)
                             }
 
-                            // Row B: Mini Sparkline & Today / 52Wk High-Low
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(IbkrSurfaceVariant)
+                                    .border(1.dp, IbkrBorder.copy(alpha = 0.5f))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                // Mini Sparkline Chart
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1.2f)
-                                        .height(48.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(IbkrCanvas)
-                                        .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
-                                        .padding(4.dp)
+                                // Real OrderBook Bid/Ask when loaded, or Real 24H Low / High boxes
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    IbkrMiniSparkline(
-                                        isBullish = isPos,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-
-                                // Metrics Columns (Today H/L, 24h Vol)
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Text(text = "Today H/L", color = IbkrTextSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                                    Text(
-                                        text = "${String.format(Locale.US, "%.1f", (if (isToman) item.priceToman else item.priceUsdt) * 1.015)} / ${String.format(Locale.US, "%.1f", (if (isToman) item.priceToman else item.priceUsdt) * 0.985)}",
-                                        color = IbkrTextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                    val volStr = when {
-                                        item.volume24h >= 1_000_000_000 -> String.format(Locale.US, "%.1fB", item.volume24h / 1_000_000_000.0)
-                                        item.volume24h >= 1_000_000 -> String.format(Locale.US, "%.1fM", item.volume24h / 1_000_000.0)
-                                        item.volume24h >= 1_000 -> String.format(Locale.US, "%.1fK", item.volume24h / 1_000.0)
-                                        else -> String.format(Locale.US, "%.0f", item.volume24h)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(IbkrBidBg)
+                                            .border(1.dp, IbkrBid.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        val bidTxt = if (matchingOb != null && matchingOb.bestBid > 0.0) {
+                                            "BID ${NumberFormat.getNumberInstance(Locale.US).format(matchingOb.bestBid.toLong())} ت"
+                                        } else {
+                                            "24H LOW ${fmtRange(lowVal)}"
+                                        }
+                                        Text(
+                                            text = bidTxt,
+                                            color = IbkrBid,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
                                     }
-                                    Text(text = "24h Volume", color = IbkrTextSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                                    Text(
-                                        text = volStr,
-                                        color = IbkrTextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-                            }
 
-                            // Row C: Direct Action Buttons (View Chart, Trade, Order Book)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Button(
-                                    onClick = { onNavigateToChart(item.symbol) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = IbkrBid),
-                                    contentPadding = PaddingValues(vertical = 4.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Icon(Icons.Filled.ShowChart, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                        Text(if (isFa) "نمودار زنده" else "View Chart", fontSize = 10.5.sp, fontFamily = VazirmatnFontFamily, color = Color.White)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(IbkrAskBg)
+                                            .border(1.dp, IbkrAsk.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        val askTxt = if (matchingOb != null && matchingOb.bestAsk > 0.0) {
+                                            "ASK ${NumberFormat.getNumberInstance(Locale.US).format(matchingOb.bestAsk.toLong())} ت"
+                                        } else {
+                                            "24H HIGH ${fmtRange(highVal)}"
+                                        }
+                                        Text(
+                                            text = askTxt,
+                                            color = IbkrAsk,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
                                     }
                                 }
 
-                                OutlinedButton(
-                                    onClick = { onQuickOrder(item.symbol) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = IbkrTextPrimary),
-                                    border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(IbkrBorder)),
-                                    contentPadding = PaddingValues(vertical = 4.dp)
+                                // Mini Trend Curve & Real 24h Range / Volume
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Text(if (isFa) "سفارش سریع" else "Trade", fontSize = 10.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1.2f)
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(IbkrCanvas)
+                                            .border(1.dp, IbkrBorder, RoundedCornerShape(6.dp))
+                                            .padding(4.dp)
+                                    ) {
+                                        IbkrMiniSparkline(
+                                            isBullish = isPos,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(text = if (isFa) "کف / سقف ۲۴ساعته" else "24H L / H", color = IbkrTextSecondary, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                        Text(
+                                            text = "${fmtRange(lowVal)} / ${fmtRange(highVal)}",
+                                            color = IbkrTextPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                        val volStr = when {
+                                            item.volume24h >= 1_000_000_000 -> String.format(Locale.US, "%.1fB", item.volume24h / 1_000_000_000.0)
+                                            item.volume24h >= 1_000_000 -> String.format(Locale.US, "%.1fM", item.volume24h / 1_000_000.0)
+                                            item.volume24h >= 1_000 -> String.format(Locale.US, "%.1fK", item.volume24h / 1_000.0)
+                                            item.volume24h > 0.0 -> String.format(Locale.US, "%.1f", item.volume24h)
+                                            else -> "--"
+                                        }
+                                        Text(text = if (isFa) "حجم ۲۴ ساعته" else "24h Volume", color = IbkrTextSecondary, fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                        Text(
+                                            text = volStr,
+                                            color = IbkrTextPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
                                 }
 
-                                OutlinedButton(
-                                    onClick = { onOpenOrderBook(item.symbol) },
-                                    modifier = Modifier.weight(0.9f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = IbkrTextSecondary),
-                                    border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(IbkrBorder)),
-                                    contentPadding = PaddingValues(vertical = 4.dp)
+                                // Direct Action Buttons (View Chart, Trade, Order Book)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text(if (isFa) "عمق بازار" else "Book", fontSize = 10.5.sp, fontFamily = VazirmatnFontFamily)
+                                    Button(
+                                        onClick = { onNavigateToChart(item.symbol) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = IbkrBid),
+                                        contentPadding = PaddingValues(vertical = 6.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Icon(Icons.Filled.ShowChart, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                            Text(if (isFa) "نمودار زنده" else "View Chart", fontSize = 11.sp, fontFamily = VazirmatnFontFamily, color = Color.White)
+                                        }
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { onQuickOrder(item.symbol) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = IbkrTextPrimary),
+                                        border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(IbkrBorder)),
+                                        contentPadding = PaddingValues(vertical = 6.dp)
+                                    ) {
+                                        Text(if (isFa) "سفارش سریع" else "Trade", fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { onOpenOrderBook(item.symbol) },
+                                        modifier = Modifier.weight(0.9f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = IbkrTextSecondary),
+                                        border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(IbkrBorder)),
+                                        contentPadding = PaddingValues(vertical = 6.dp)
+                                    ) {
+                                        Text(if (isFa) "عمق بازار" else "Book", fontSize = 11.sp, fontFamily = VazirmatnFontFamily)
+                                    }
                                 }
                             }
                         }

@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.FrostedGlassCard
 import com.example.StrategyParams
+import com.example.network.MetaTraderBridgeConfig
+import com.example.ui.components.MetaTraderBridgeCard
 import com.example.ui.theme.*
 import java.util.Locale
 
@@ -32,6 +34,14 @@ import java.util.Locale
 fun ParamsView(
     params: StrategyParams,
     isFa: Boolean,
+    bridgeConfig: MetaTraderBridgeConfig = MetaTraderBridgeConfig(),
+    isVerifyingMetaApi: Boolean = false,
+    metaApiVerificationNote: String? = null,
+    isVerifyingAwsBridge: Boolean = false,
+    awsVerificationNote: String? = null,
+    onSaveBridgeConfig: (MetaTraderBridgeConfig) -> Unit = {},
+    onVerifyMetaApi: (token: String, accountId: String) -> Unit = { _, _ -> },
+    onVerifyAwsBridge: (bridgeUrl: String, secret: String) -> Unit = { _, _ -> },
     onUpdateRisk: (Float) -> Unit,
     onUpdateBalance: (Double) -> Unit,
     onUpdateAtr: (Float) -> Unit,
@@ -46,6 +56,18 @@ fun ParamsView(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Spacer(modifier = Modifier.height(2.dp))
+
+        MetaTraderBridgeCard(
+            config = bridgeConfig,
+            isVerifying = isVerifyingMetaApi,
+            verificationNote = metaApiVerificationNote,
+            isFa = isFa,
+            onSaveConfig = onSaveBridgeConfig,
+            onVerifyMetaApi = onVerifyMetaApi,
+            isVerifyingAws = isVerifyingAwsBridge,
+            awsVerificationNote = awsVerificationNote,
+            onVerifyAwsBridge = onVerifyAwsBridge
+        )
 
         // Capital & Risk Settings Card
         FrostedGlassCard(
@@ -143,21 +165,21 @@ fun ParamsView(
                 Text(if (isFa) "تایم‌فریم مبنای استراتژی" else "STRATEGY BASE TIMEFRAME", color = Slate400, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = VazirmatnFontFamily)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("5m", "15m", "1h", "4h", "1d").forEach { tf ->
+                    listOf("1m", "3m", "5m", "15m", "1h", "4h", "1d").forEach { tf ->
                         val isSelected = params.preferredTimeframe.equals(tf, ignoreCase = true)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (isSelected) Blue600.copy(alpha = 0.4f) else FrostedGlassSurface)
-                                .border(1.dp, if (isSelected) Cyan400 else FrostedBorderBottom, RoundedCornerShape(12.dp))
+                                .border(1.dp, if (isSelected) Cyan400 else FrostedBorderBottom, RoundedCornerShape(10.dp))
                                 .clickable { onUpdateTimeframe(tf) }
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(tf, color = if (isSelected) Slate50 else Slate400, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(tf, color = if (isSelected) Slate50 else Slate400, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

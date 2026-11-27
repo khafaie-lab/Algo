@@ -10,6 +10,7 @@ import retrofit2.converter.moshi.MoshiConverterFactory
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -62,9 +63,9 @@ class NobitexRepository {
     }
 
     // In-Memory Persistent Cache of Last Legitimate Market Data (Zero Mock)
-    private var cachedStats: NobitexStatsResponse? = null
-    private var cachedOrderBooks: MutableMap<String, NobitexOrderBookResponse> = mutableMapOf()
-    private var cachedCandles: MutableMap<String, NobitexUdfHistoryResponse> = mutableMapOf()
+    @Volatile private var cachedStats: NobitexStatsResponse? = null
+    private val cachedOrderBooks = ConcurrentHashMap<String, NobitexOrderBookResponse>()
+    private val cachedCandles = ConcurrentHashMap<String, NobitexUdfHistoryResponse>()
 
     // Last successful sync record
     private var lastSuccessfulTimestamp: String = ""

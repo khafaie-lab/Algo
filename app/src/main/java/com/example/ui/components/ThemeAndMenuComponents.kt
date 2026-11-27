@@ -238,7 +238,11 @@ fun AppNavigationDrawerContent(
                                     .background(IbkrGreen)
                             )
                             Text(
-                                text = if (selectedAsset.contains("IRT")) "USDT/IRT • $price" else "$selectedAsset/USDT • $price",
+                                text = when {
+                                    selectedAsset.contains("IRT") -> "USDT/IRT • $price"
+                                    selectedAsset.equals("XAU/USD", ignoreCase = true) -> "XAU/USD • $price"
+                                    else -> "$selectedAsset/USDT • $price"
+                                },
                                 color = IbkrTextSecondary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
@@ -441,11 +445,14 @@ fun AddCryptoSymbolDialog(
     }
 
     val cleanedCustom = remember(query) {
-        query.replace("USDT", "", ignoreCase = true)
-            .replace("/IRT", "", ignoreCase = true)
-            .replace("/", "")
-            .trim()
-            .uppercase()
+        val upper = query.trim().uppercase()
+        when (upper) {
+            "XAU", "XAUUSD", "XAU/USD", "GOLD" -> "XAU/USD"
+            else -> upper.replace("USDT", "", ignoreCase = true)
+                .replace("/IRT", "", ignoreCase = true)
+                .replace("/", "")
+                .trim()
+        }
     }
     val canAddCustom = cleanedCustom.length in 2..10 &&
         SUPPORTED_CRYPTO_CATALOG.none { it.symbol.equals(cleanedCustom, ignoreCase = true) }
@@ -594,13 +601,32 @@ fun AddCryptoSymbolDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    val pairLabel = when (item.symbol) {
+                                        "USDT/IRT", "XAU/USD" -> item.symbol
+                                        else -> "${item.symbol}/USDT"
+                                    }
                                     Text(
-                                        text = if (item.symbol == "USDT/IRT") "USDT/IRT" else "${item.symbol}/USDT",
+                                        text = pairLabel,
                                         color = IbkrTextPrimary,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
+                                    if (item.symbol == "XAU/USD" || item.symbol == "PAXG") {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(Amber400.copy(alpha = 0.18f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isFa) "طلا" else "GOLD",
+                                                color = Amber400,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = MinimalPersianFontFamily
+                                            )
+                                        }
+                                    }
                                     if (isInWatchlist) {
                                         Box(
                                             modifier = Modifier
@@ -610,7 +636,7 @@ fun AddCryptoSymbolDialog(
                                             Text(
                                                 text = if (isFa) "در لیست" else "ADDED",
                                                 color = IbkrGreen,
-                                                fontSize = 9.sp,
+                                                fontSize = 9.5.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 fontFamily = MinimalPersianFontFamily
                                             )

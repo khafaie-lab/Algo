@@ -1,3 +1,21 @@
 <resources>
     <string name="app_name">Algo Strategy</string>
+    <string name="tab_markets">Markets</string>
+    <string name="tab_scanner">Scanner</string>
+    <string name="tab_chart">Chart</string>
+    <string name="tab_journal">Journal</string>
+    <string name="tab_settings">Settings</string>
+    <string name="status_live">Live</string>
+    <string name="status_stale">Stale</string>
+    <string name="status_offline">Offline</string>
+    <string name="no_trade_signal">No Valid Trade Setup</string>
+    <string name="confirm_paper_trade">Confirm Paper Trade</string>
+    <string name="backtest_lab_title">Quant Backtest Lab</string>
+    <string name="about_guide_title">About &amp; Guide</string>
+    <string name="mt_cfd_warning">MetaTrader trades CFDs; spot price and spread may differ from crypto exchanges.</string>
+    <string name="exchange_source_title">Data Source</string>
+    <string name="gold_xau_label">Gold XAU/USD</string>
+    <string name="paper_ticket_title">Paper Order Ticket</string>
+    <string name="backtest_simple_mode">Simple Mode</string>
+    <string name="backtest_advanced_mode">Advanced Tuning</string>
 </resources>
