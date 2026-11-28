@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.example.quant.ExecutionCostModel
 import com.example.quant.QuantScannerEngine
 import com.example.ui.theme.*
 import java.text.NumberFormat
@@ -61,7 +62,8 @@ fun BacktestLabDialog(
         minScore: Int,
         atrMult: Float,
         targetRr: Double,
-        directionFilter: String
+        directionFilter: String,
+        costModel: ExecutionCostModel?
     ) -> Unit,
     onCancelBacktest: () -> Unit = {},
     onApplyParams: (atrMult: Float, timeframe: String) -> Unit,
@@ -85,8 +87,22 @@ fun BacktestLabDialog(
     var atrMult by remember { mutableFloatStateOf(currentParams.atrMultiplier) }
     var targetRr by remember { mutableDoubleStateOf(2.0) }
     var directionFilter by remember { mutableStateOf("ALL") }
+    var spreadUnits by remember { mutableDoubleStateOf(0.25) }
+    var commissionUsd by remember { mutableDoubleStateOf(7.0) }
+    var slippageBps by remember { mutableDoubleStateOf(2.5) }
+    var swapPerNight by remember { mutableDoubleStateOf(-4.5) }
+    var executionDelayBars by remember { mutableIntStateOf(0) }
     val tradePageSize = 15
     var loadedTradeCount by remember(backtestState) { mutableIntStateOf(tradePageSize) }
+
+    fun currentCostModel(): ExecutionCostModel = ExecutionCostModel(
+        spreadPriceUnits = spreadUnits,
+        commissionUsdPerLotRoundTrip = commissionUsd,
+        slippageBps = slippageBps,
+        swapLongUsdPerLotNight = swapPerNight,
+        swapShortUsdPerLotNight = swapPerNight * -0.25,
+        executionDelayBars = executionDelayBars
+    )
 
     val symbolOptions = remember(watchlistSymbols, selectedSymbol) {
         (listOf("XAU/USD", selectedSymbol) + watchlistSymbols)
@@ -114,7 +130,8 @@ fun BacktestLabDialog(
             minScore,
             atrMult,
             targetRr,
-            directionFilter
+            directionFilter,
+            currentCostModel()
         )
     }
 
@@ -377,7 +394,7 @@ fun BacktestLabDialog(
                                     candleLimit = if (selectedTimeframe in listOf("1m", "3m", "5m")) 1000 else 500
                                     directionFilter = "ALL"
                                     loadedTradeCount = tradePageSize
-                                    onRunBacktest(selectedSymbol, selectedTimeframe, candleLimit, 70, 1.5f, 2.0, "ALL")
+                                    onRunBacktest(selectedSymbol, selectedTimeframe, candleLimit, 70, 1.5f, 2.0, "ALL", currentCostModel())
                                 }
                             )
                             PresetChip(
@@ -394,7 +411,7 @@ fun BacktestLabDialog(
                                     candleLimit = if (selectedTimeframe in listOf("1m", "3m", "5m")) 1000 else 500
                                     directionFilter = "ALL"
                                     loadedTradeCount = tradePageSize
-                                    onRunBacktest(selectedSymbol, selectedTimeframe, candleLimit, 58, 1.5f, 2.0, "ALL")
+                                    onRunBacktest(selectedSymbol, selectedTimeframe, candleLimit, 58, 1.5f, 2.0, "ALL", currentCostModel())
                                 }
                             )
                             PresetChip(
@@ -413,7 +430,7 @@ fun BacktestLabDialog(
                                     candleLimit = 1000
                                     directionFilter = "ALL"
                                     loadedTradeCount = tradePageSize
-                                    onRunBacktest("XAU/USD", "3m", 1000, 58, 1.5f, 2.0, "ALL")
+                                    onRunBacktest("XAU/USD", "3m", 1000, 58, 1.5f, 2.0, "ALL", currentCostModel())
                                 }
                             )
                             PresetChip(
@@ -432,7 +449,7 @@ fun BacktestLabDialog(
                                     candleLimit = 500
                                     directionFilter = "ALL"
                                     loadedTradeCount = tradePageSize
-                                    onRunBacktest("XAU/USD", "1h", 500, 62, 1.5f, 2.0, "ALL")
+                                    onRunBacktest("XAU/USD", "1h", 500, 62, 1.5f, 2.0, "ALL", currentCostModel())
                                 }
                             )
                         }
@@ -479,6 +496,24 @@ fun BacktestLabDialog(
                                     selectedKey = directionFilter,
                                     onSelect = { directionFilter = it; activePreset = "CUSTOM" }
                                 )
+                                SelectorStrip(
+                                    label = if (isFa) "اسپرد:" else "Spread:",
+                                    options = listOf(0.15, 0.25, 0.40, 0.70).map { it to "$$it" },
+                                    selectedKey = spreadUnits,
+                                    onSelect = { spreadUnits = it }
+                                )
+                                SelectorStrip(
+                                    label = if (isFa) "کمیسیون:" else "Comm/Lot:",
+                                    options = listOf(0.0, 4.0, 7.0, 12.0).map { it to "$${it.toInt()}" },
+                                    selectedKey = commissionUsd,
+                                    onSelect = { commissionUsd = it }
+                                )
+                                SelectorStrip(
+                                    label = if (isFa) "اسلیپیج/تاخیر:" else "Slip/Delay:",
+                                    options = listOf(0 to "0b", 1 to "+1b", 2 to "+2b"),
+                                    selectedKey = executionDelayBars,
+                                    onSelect = { executionDelayBars = it }
+                                )
                             }
                         }
 
@@ -496,7 +531,8 @@ fun BacktestLabDialog(
                                         minScore,
                                         atrMult,
                                         targetRr,
-                                        directionFilter
+                                        directionFilter,
+                                        currentCostModel()
                                     )
                                 },
                                 enabled = !isLoading,
@@ -651,7 +687,8 @@ fun BacktestLabDialog(
                                                 minScore,
                                                 atrMult,
                                                 targetRr,
-                                                directionFilter
+                                                directionFilter,
+                                                currentCostModel()
                                             )
                                         },
                                         shape = RoundedCornerShape(8.dp),
@@ -680,6 +717,24 @@ fun BacktestLabDialog(
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     BeginnerVerdictCard(report = report, isFa = isFa)
 
+                                    if (report.shortTimeframeWarning.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(Amber400.copy(alpha = 0.14f))
+                                                .border(1.dp, Amber400.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                                .padding(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "⚠️ ${report.shortTimeframeWarning}",
+                                                color = Amber400,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = MinimalPersianFontFamily
+                                            )
+                                        }
+                                    }
+
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -703,6 +758,47 @@ fun BacktestLabDialog(
                                                 fontSize = 11.sp,
                                                 fontFamily = FontFamily.Monospace
                                             )
+                                        }
+                                        val cm = report.executionCostModel
+                                        Text(
+                                            text = "Spread=${cm.spreadPriceUnits} • Comm=$${cm.commissionUsdPerLotRoundTrip}/lot • Slip=${cm.slippageBps}bps • Delay=${cm.executionDelayBars}b • Expired=${report.expiredLimitOrders} • Canceled=${report.canceledInvalidOrders}",
+                                            color = AppTextSecondary,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                        if (report.gradeRationale.isNotBlank()) {
+                                            Text(
+                                                text = report.gradeRationale,
+                                                color = AppText,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = MinimalPersianFontFamily
+                                            )
+                                        }
+                                    }
+
+                                    if (report.walkForwardFolds.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            report.walkForwardFolds.forEach { fold ->
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(7.dp))
+                                                        .background(AppSurfaceVariant)
+                                                        .border(1.dp, AppBorder, RoundedCornerShape(7.dp))
+                                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "Fold #${fold.foldIndex}: IS ${String.format(Locale.US, "%+.2fR", fold.isExpectancyR)} | OOS ${String.format(Locale.US, "%+.2fR", fold.oosExpectancyR)} (${fold.oosTrades}T)",
+                                                        color = if (fold.oosExpectancyR >= 0.0) AppBullish else AppBearish,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 

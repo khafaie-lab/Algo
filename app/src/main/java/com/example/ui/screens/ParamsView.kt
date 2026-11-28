@@ -7,18 +7,24 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -26,6 +32,8 @@ import androidx.compose.ui.unit.sp
 import com.example.FrostedGlassCard
 import com.example.StrategyParams
 import com.example.network.MetaTraderBridgeConfig
+import com.example.quant.ConfluenceGroupWeights
+import com.example.quant.EditableContractSpec
 import com.example.ui.components.MetaTraderBridgeCard
 import com.example.ui.theme.*
 import java.util.Locale
@@ -46,7 +54,10 @@ fun ParamsView(
     onUpdateBalance: (Double) -> Unit,
     onUpdateAtr: (Float) -> Unit,
     onUpdateTimeframe: (String) -> Unit,
-    onToggleRule: (String) -> Unit
+    onToggleRule: (String) -> Unit,
+    onUpdateGoldContractSpec: (EditableContractSpec) -> Unit = {},
+    onUpdateConfluenceWeights: (ConfluenceGroupWeights) -> Unit = {},
+    onUpdateBrokerOffset: (Int) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -264,7 +275,230 @@ fun ParamsView(
             }
         }
 
+        // Broker Server Time Offset & Gold Contract Specification Card
+        FrostedGlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            accentGlow = Amber400
+        ) {
+            val curSpec = params.goldContractSpecOverride
+            var contractSizeText by remember(curSpec) { mutableStateOf(curSpec.contractSize.toString()) }
+            var tickSizeText by remember(curSpec) { mutableStateOf(curSpec.tickSize.toString()) }
+            var tickValueText by remember(curSpec) { mutableStateOf(curSpec.tickValue.toString()) }
+            var minLotText by remember(curSpec) { mutableStateOf(curSpec.minLot.toString()) }
+            var maxLotText by remember(curSpec) { mutableStateOf(curSpec.maxLot.toString()) }
+            var lotStepText by remember(curSpec) { mutableStateOf(curSpec.lotStep.toString()) }
+            var accountCcyText by remember(curSpec) { mutableStateOf(curSpec.accountCurrency) }
+            var convRateText by remember(curSpec) { mutableStateOf(curSpec.conversionRateToAccount.toString()) }
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    if (isFa) "مشخصات قرارداد طلا (MT4/MT5) و ساعت سرور بروکر" else "GOLD CONTRACT SPEC & BROKER OFFSET",
+                    color = Amber400,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = VazirmatnFontFamily
+                )
+
+                Text(
+                    if (isFa) "آفست ساعت سرور بروکر (دقیقه نسبت به UTC):" else "Broker Server Time Offset (mins vs UTC):",
+                    color = Slate400,
+                    fontSize = 11.sp,
+                    fontFamily = VazirmatnFontFamily
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0 to "UTC+0", 120 to "EET +2", 180 to "EEST +3", -240 to "NY -4").forEach { (offMin, lbl) ->
+                        val isSel = params.brokerServerOffsetMinutes == offMin
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) Amber400.copy(alpha = 0.25f) else FrostedGlassSurface)
+                                .border(1.dp, if (isSel) Amber400 else FrostedBorderBottom, RoundedCornerShape(8.dp))
+                                .clickable { onUpdateBrokerOffset(offMin) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(lbl, color = if (isSel) Amber300 else Slate400, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color(0x10FFFFFF))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SpecMiniField(if (isFa) "Contract Size" else "Contract Size", contractSizeText, { contractSizeText = it }, Modifier.weight(1f))
+                    SpecMiniField(if (isFa) "Tick Size" else "Tick Size", tickSizeText, { tickSizeText = it }, Modifier.weight(1f))
+                    SpecMiniField(if (isFa) "Tick Value" else "Tick Value", tickValueText, { tickValueText = it }, Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SpecMiniField("Min Lot", minLotText, { minLotText = it }, Modifier.weight(1f))
+                    SpecMiniField("Max Lot", maxLotText, { maxLotText = it }, Modifier.weight(1f))
+                    SpecMiniField("Lot Step", lotStepText, { lotStepText = it }, Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SpecMiniField("Acct Ccy", accountCcyText, { accountCcyText = it.uppercase() }, Modifier.weight(1f))
+                    SpecMiniField("Conv Rate", convRateText, { convRateText = it }, Modifier.weight(1f))
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onUpdateGoldContractSpec(EditableContractSpec()) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(if (isFa) "پیش‌فرض ۱۰۰ انس" else "Reset 100oz", fontSize = 11.sp, color = Slate300, fontFamily = VazirmatnFontFamily)
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateGoldContractSpec(
+                                EditableContractSpec(
+                                    contractSize = contractSizeText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 100.0,
+                                    tickSize = tickSizeText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.01,
+                                    tickValue = tickValueText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0,
+                                    minLot = minLotText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.01,
+                                    maxLot = maxLotText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 50.0,
+                                    lotStep = lotStepText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.01,
+                                    profitCurrency = "USD",
+                                    accountCurrency = accountCcyText.ifBlank { "USD" },
+                                    conversionRateToAccount = convRateText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0,
+                                    isCustomOverride = true
+                                )
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Amber500),
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .testTag("save_gold_contract_spec_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(if (isFa) "ذخیره مشخصات طلا" else "Save Gold Spec", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.Black, fontFamily = VazirmatnFontFamily)
+                    }
+                }
+            }
+        }
+
+        // 6-Group Confluence Weight Customization Card
+        FrostedGlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            accentGlow = Cyan500
+        ) {
+            val gw = params.groupWeights
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (isFa) "وزن‌دهی ۶ گروه همگرایی (امتیاز ۰ تا ۱۰۰)" else "6-GROUP CONFLUENCE WEIGHTS",
+                        color = Cyan300,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                    Text(
+                        text = "${if (isFa) "جمع" else "Sum"}: ${gw.totalWeight}",
+                        color = Slate300,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                WeightControlRow(if (isFa) "ساختار بازار (BOS/CHoCH)" else "Market Structure", gw.marketStructure) { v ->
+                    onUpdateConfluenceWeights(gw.copy(marketStructure = v))
+                }
+                WeightControlRow(if (isFa) "نقدینگی / SMC" else "Liquidity / SMC", gw.liquidity) { v ->
+                    onUpdateConfluenceWeights(gw.copy(liquidity = v))
+                }
+                WeightControlRow(if (isFa) "روند (HTF/EMA)" else "Trend Alignment", gw.trend) { v ->
+                    onUpdateConfluenceWeights(gw.copy(trend = v))
+                }
+                WeightControlRow(if (isFa) "مومنتوم (RSI)" else "Momentum", gw.momentum) { v ->
+                    onUpdateConfluenceWeights(gw.copy(momentum = v))
+                }
+                WeightControlRow(if (isFa) "کیفیت ورود و R:R" else "Entry Quality", gw.entryQuality) { v ->
+                    onUpdateConfluenceWeights(gw.copy(entryQuality = v))
+                }
+                WeightControlRow(if (isFa) "شرایط بازار و سشن" else "Market Conditions", gw.marketConditions) { v ->
+                    onUpdateConfluenceWeights(gw.copy(marketConditions = v))
+                }
+
+                OutlinedButton(
+                    onClick = { onUpdateConfluenceWeights(ConfluenceGroupWeights()) },
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isFa) "بازگشت به وزن استاندارد (20/25/20/15/10/10)" else "Reset Default Weights (20/25/20/15/10/10)", fontSize = 10.5.sp, color = Slate300, fontFamily = VazirmatnFontFamily)
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun SpecMiniField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = Slate400, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            textStyle = TextStyle(color = Slate100, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF0F172A))
+                .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun WeightControlRow(
+    label: String,
+    weight: Int,
+    onChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = Slate200, fontSize = 11.sp, fontFamily = VazirmatnFontFamily, modifier = Modifier.weight(1f))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(FrostedGlassSurface)
+                    .border(1.dp, FrostedBorderBottom, RoundedCornerShape(6.dp))
+                    .clickable { onChange((weight - 5).coerceAtLeast(0)) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("-", color = Slate200, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Text("$weight", color = Cyan300, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(FrostedGlassSurface)
+                    .border(1.dp, FrostedBorderBottom, RoundedCornerShape(6.dp))
+                    .clickable { onChange((weight + 5).coerceAtMost(50)) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("+", color = Slate200, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
     }
 }
 

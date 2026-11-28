@@ -1,15 +1,21 @@
 package com.example
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.JournalRepository
 import com.example.data.TradeJournalDatabase
+import com.example.network.CacheStateStatus
+import com.example.network.CandleValidator
 import com.example.network.DataFreshnessState
+import com.example.network.DukascopyHistoricalStore
 import com.example.network.ExchangeSource
 import com.example.network.FreshnessStatus
 import com.example.network.GlobalOhlcvRepository
+import com.example.network.GoldDiagnosticsState
+import com.example.network.GoldMarketType
 import com.example.network.MetaApiBridgeClient
 import com.example.network.MetaApiTradeResult
 import com.example.network.MetaTraderBridgeConfig
@@ -17,8 +23,24 @@ import com.example.network.MetaTraderExecutionMode
 import com.example.network.NobitexConnectionState
 import com.example.network.NobitexRepository
 import com.example.network.NobitexStatusType
+import com.example.network.PriceBasis
 import com.example.network.QuickExecutionStatus
+import com.example.network.VolumeDataQuality
+import com.example.network.VolumeType
+import com.example.quant.ConfluenceGroupBreakdown
+import com.example.quant.ConfluenceGroupWeights
+import com.example.quant.DataQualityAttribution
+import com.example.quant.EditableContractSpec
+import com.example.quant.ExecutionCostModel
+import com.example.quant.GoldMacroCalendar
+import com.example.quant.GoldTimeframePreset
+import com.example.quant.IndicatorValidity
+import com.example.quant.MacroEventAlert
+import com.example.quant.MacroEventItem
+import com.example.quant.MarketStructureEvent
 import com.example.quant.QuantScannerEngine
+import com.example.quant.SignalStatus
+import com.example.quant.SmcZoneDetail
 import java.util.concurrent.ConcurrentHashMap
 import com.example.ui.theme.AppThemePreset
 import com.example.ui.theme.ThemeState
@@ -137,7 +159,13 @@ data class AdvisorSetup(
     val invalidationValue: Double = 0.0,
     val playbook: String = "",
     val suggestedOrderType: String = "MARKET CLOSE",
-    val htfBias: String = "NEUTRAL"
+    val htfBias: String = "NEUTRAL",
+    val signalStatus: SignalStatus = SignalStatus.VALID_SIGNAL,
+    val indicatorValidity: IndicatorValidity? = null,
+    val regime: String = "",
+    val marketStructureEvents: List<MarketStructureEvent> = emptyList(),
+    val smcZones: List<SmcZoneDetail> = emptyList(),
+    val isProxyGold: Boolean = false
 )
 
 data class OrderBookEntry(
@@ -228,7 +256,13 @@ data class StrategyParams(
     val enableOrderBlock: Boolean = true,
     val enableRsiDiv: Boolean = true,
     val enableChoch: Boolean = true,
-    val enableVolumeFilter: Boolean = true
+    val enableVolumeFilter: Boolean = true,
+    val groupWeights: ConfluenceGroupWeights = ConfluenceGroupWeights(),
+    val goldTimeframePreset: GoldTimeframePreset = GoldTimeframePreset(),
+    val goldContractSpecOverride: EditableContractSpec = EditableContractSpec(),
+    val brokerServerOffsetMinutes: Int = 0,
+    val dailyLossWarningLimitPct: Float = 3.0f,
+    val maxOpenRiskWarningPct: Float = 4.0f
 )
 
 sealed interface BacktestLabState {
@@ -300,7 +334,26 @@ data class ScannerOpportunity(
     val oosTrades: Int = 0,
     val sessionBadge: String = "",
     val atrSpikeRatio: Double = 1.0,
-    val isVolumeAvailable: Boolean = true
+    val isVolumeAvailable: Boolean = true,
+    val signalStatus: SignalStatus = SignalStatus.VALID_SIGNAL,
+    val regimeLabel: String = "",
+    val isEma50Valid: Boolean = true,
+    val isEma200Valid: Boolean = true,
+    val isHtfAvailable: Boolean = true,
+    val volumeType: VolumeType = VolumeType.REAL_EXCHANGE,
+    val volumeDataQuality: VolumeDataQuality = VolumeDataQuality.VALID_REAL,
+    val isProxyGold: Boolean = false,
+    val marketTypeLabel: String = "",
+    val priceBasisLabel: String = "",
+    val isLtfHtfCompatible: Boolean = true,
+    val compatibilityWarning: String = "",
+    val groupBreakdown: ConfluenceGroupBreakdown = ConfluenceGroupBreakdown(),
+    val structureEvents: List<MarketStructureEvent> = emptyList(),
+    val smcZones: List<SmcZoneDetail> = emptyList(),
+    val invalidationReason: String = "",
+    val generatedAtTimestampMs: Long = System.currentTimeMillis(),
+    val expiresAtTimestampMs: Long = 0L,
+    val macroAlertSummary: String = ""
 )
 
 fun generateInitialScannerOpportunities(): List<ScannerOpportunity> = emptyList()
@@ -495,6 +548,19 @@ class MarketDataViewModel : ViewModel() {
     private val _awsVerificationNote = MutableStateFlow<String?>(null)
     val awsVerificationNote: StateFlow<String?> = _awsVerificationNote.asStateFlow()
 
+    private val _goldDiagnostics = MutableStateFlow(GoldDiagnosticsState())
+    val goldDiagnostics: StateFlow<GoldDiagnosticsState> = _goldDiagnostics.asStateFlow()
+
+    private val _isTestingGoldConnection = MutableStateFlow(false)
+    val isTestingGoldConnection: StateFlow<Boolean> = _isTestingGoldConnection.asStateFlow()
+
+    private val _dukascopyImportMessage = MutableStateFlow<String?>(null)
+    val dukascopyImportMessage: StateFlow<String?> = _dukascopyImportMessage.asStateFlow()
+
+    private val _customMacroEvents = MutableStateFlow<List<MacroEventItem>>(emptyList())
+    private val _goldMacroAlerts = MutableStateFlow(GoldMacroCalendar.evaluateProximityAlerts())
+    val goldMacroAlerts: StateFlow<List<MacroEventAlert>> = _goldMacroAlerts.asStateFlow()
+
     private val lastQuickExecTimes = ConcurrentHashMap<String, Long>()
     private var contextAttached = false
     private var appContext: Context? = null
@@ -505,6 +571,7 @@ class MarketDataViewModel : ViewModel() {
     private var quickExecJob: Job? = null
 
     init {
+        refreshMacroAlerts()
         fetchRealTimeData()
         fetchNobitexData()
         fetchCandles(_selectedAsset.value, _chartTimeframe.value)
@@ -521,19 +588,20 @@ class MarketDataViewModel : ViewModel() {
         appContext = context.applicationContext
         loadAuthorProfile(context)
         loadMetaTraderBridgeConfig(context)
+        loadStrategyParamsPrefs(context)
+        ohlcvRepo.dukascopyStore.preloadFromContext(context)
         try {
             val prefs = context.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
             val savedSrcId = prefs.getString("selected_exchange_source", ExchangeSource.AUTO.id)
             val parsedSource = ExchangeSource.entries.find { it.id == savedSrcId } ?: ExchangeSource.AUTO
-            val loadedSource = if (parsedSource == ExchangeSource.TWELVE_DATA) ExchangeSource.AUTO else parsedSource
-            if (loadedSource != _selectedExchangeSource.value) {
-                _selectedExchangeSource.value = loadedSource
+            if (parsedSource != _selectedExchangeSource.value) {
+                _selectedExchangeSource.value = parsedSource
                 fetchRealTimeData()
                 fetchCandles(_selectedAsset.value, _chartTimeframe.value)
                 runSmartScanner()
             }
         } catch (e: Exception) {
-            Log.w("MarketData", "Exchange source load failed: ${e.message}")
+            android.util.Log.w("MarketData", "Exchange source load failed: ${e.message}")
         }
         try {
             val db = TradeJournalDatabase.getDatabase(context)
@@ -809,8 +877,145 @@ class MarketDataViewModel : ViewModel() {
         }
     }
 
+    private fun loadStrategyParamsPrefs(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+            val isCustomSpec = prefs.getBoolean("gold_spec_custom", false)
+            val loadedSpec = EditableContractSpec(
+                contractSize = prefs.getString("gold_contract_size", "100.0")?.toDoubleOrNull() ?: 100.0,
+                tickSize = prefs.getString("gold_tick_size", "0.01")?.toDoubleOrNull() ?: 0.01,
+                tickValue = prefs.getString("gold_tick_value", "1.0")?.toDoubleOrNull() ?: 1.0,
+                minLot = prefs.getString("gold_min_lot", "0.01")?.toDoubleOrNull() ?: 0.01,
+                maxLot = prefs.getString("gold_max_lot", "50.0")?.toDoubleOrNull() ?: 50.0,
+                lotStep = prefs.getString("gold_lot_step", "0.01")?.toDoubleOrNull() ?: 0.01,
+                profitCurrency = prefs.getString("gold_profit_ccy", "USD").orEmpty().ifBlank { "USD" },
+                accountCurrency = prefs.getString("gold_account_ccy", "USD").orEmpty().ifBlank { "USD" },
+                conversionRateToAccount = prefs.getString("gold_conv_rate", "1.0")?.toDoubleOrNull() ?: 1.0,
+                isCustomOverride = isCustomSpec
+            )
+            val weights = ConfluenceGroupWeights(
+                marketStructure = prefs.getInt("w_structure", 20),
+                liquidity = prefs.getInt("w_liquidity", 25),
+                trend = prefs.getInt("w_trend", 20),
+                momentum = prefs.getInt("w_momentum", 15),
+                entryQuality = prefs.getInt("w_entry", 10),
+                marketConditions = prefs.getInt("w_cond", 10)
+            )
+            _params.value = _params.value.copy(
+                goldContractSpecOverride = loadedSpec,
+                groupWeights = weights,
+                brokerServerOffsetMinutes = prefs.getInt("broker_server_offset_min", 0),
+                dailyLossWarningLimitPct = prefs.getFloat("daily_loss_warn_pct", 3.0f),
+                maxOpenRiskWarningPct = prefs.getFloat("max_open_risk_warn_pct", 4.0f)
+            )
+        } catch (_: Exception) {}
+    }
+
+    fun updateGoldContractSpec(spec: EditableContractSpec) {
+        _params.value = _params.value.copy(goldContractSpecOverride = spec)
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("gold_spec_custom", spec.isCustomOverride)
+                    .putString("gold_contract_size", spec.contractSize.toString())
+                    .putString("gold_tick_size", spec.tickSize.toString())
+                    .putString("gold_tick_value", spec.tickValue.toString())
+                    .putString("gold_min_lot", spec.minLot.toString())
+                    .putString("gold_max_lot", spec.maxLot.toString())
+                    .putString("gold_lot_step", spec.lotStep.toString())
+                    .putString("gold_profit_ccy", spec.profitCurrency)
+                    .putString("gold_account_ccy", spec.accountCurrency)
+                    .putString("gold_conv_rate", spec.conversionRateToAccount.toString())
+                    .apply()
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun updateConfluenceWeights(weights: ConfluenceGroupWeights) {
+        _params.value = _params.value.copy(groupWeights = weights)
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt("w_structure", weights.marketStructure)
+                    .putInt("w_liquidity", weights.liquidity)
+                    .putInt("w_trend", weights.trend)
+                    .putInt("w_momentum", weights.momentum)
+                    .putInt("w_entry", weights.entryQuality)
+                    .putInt("w_cond", weights.marketConditions)
+                    .apply()
+            } catch (_: Exception) {}
+        }
+        updateAdvisorSetupFromChecklist()
+    }
+
+    fun updateBrokerServerOffsetMinutes(offsetMin: Int) {
+        _params.value = _params.value.copy(brokerServerOffsetMinutes = offsetMin)
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("quantpro_author_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt("broker_server_offset_min", offsetMin)
+                    .apply()
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun refreshMacroAlerts(nowMs: Long = System.currentTimeMillis()) {
+        _goldMacroAlerts.value = GoldMacroCalendar.evaluateProximityAlerts(
+            nowMs = nowMs,
+            customEvents = _customMacroEvents.value
+        )
+    }
+
+    fun addCustomMacroEvent(title: String, timestampUtcMs: Long) {
+        val item = GoldMacroCalendar.buildUserCustomEvent(title, timestampUtcMs)
+        _customMacroEvents.value = _customMacroEvents.value + item
+        refreshMacroAlerts()
+    }
+
+    fun runGoldDataConnectionTest() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingGoldConnection.value = true
+            try {
+                val diag = ohlcvRepo.testGoldDataConnection(_selectedExchangeSource.value, _chartTimeframe.value)
+                _goldDiagnostics.value = diag
+            } finally {
+                _isTestingGoldConnection.value = false
+            }
+        }
+    }
+
+    fun importDukascopyHistoricalFile(uri: Uri, timeframe: String, context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ohlcvRepo.dukascopyStore.preloadFromContext(context)
+                val rawText = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: run {
+                        _dukascopyImportMessage.value = "امکان خواندن فایل انتخابی وجود ندارد."
+                        return@launch
+                    }
+                val summary = ohlcvRepo.dukascopyStore.importFromString(
+                    rawContent = rawText,
+                    timeframeHint = timeframe
+                )
+                if (summary.errorMessage == null && summary.validCandles > 0) {
+                    _dukascopyImportMessage.value =
+                        "بایگانی Dukascopy ($timeframe) با ${summary.validCandles} کندل معتبر ذخیره شد."
+                    fetchCandles("XAU/USD", timeframe)
+                    runGoldDataConnectionTest()
+                } else {
+                    _dukascopyImportMessage.value = summary.errorMessage ?: "خطا در پردازش فایل Dukascopy"
+                }
+            } catch (e: Exception) {
+                _dukascopyImportMessage.value = "خطا در ایمپورت Dukascopy: ${e.message ?: "نامشخص"}"
+            }
+        }
+    }
+
     private fun computeRecommendedLot(symbol: String, entry: Double, stopLoss: Double): Double {
-        val spec = QuantScannerEngine.instrumentSpecFor(symbol)
+        val spec = QuantScannerEngine.instrumentSpecFor(symbol, _params.value.goldContractSpecOverride)
         val effectiveRiskPct = if (spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD) {
             min(_params.value.riskPerTradePercent, spec.beginnerMaxRiskPct)
         } else {
@@ -1045,156 +1250,196 @@ class MarketDataViewModel : ViewModel() {
 
                 for (sym in symbolsToScan) {
                     for (tf in ltfTargets) {
-                        val ltfRes = candleMap[sym to tf] ?: continue
-                        if (activeSource == ExchangeSource.TWELVE_DATA && ltfRes.isMissingApiKey) {
-                            _missingTwelveDataKey.value = true
-                        }
-                        if (ltfRes.candles.size < 40) {
-                            ltfRes.errorMessage?.let { msg -> updatedErrors[sym] = msg }
-                            continue
-                        } else {
-                            updatedErrors.remove(sym)
-                        }
-                        val htfTf = QuantScannerEngine.htfFor(tf)
-                        val htfCandles = candleMap[sym to htfTf]?.candles ?: emptyList()
-
-                        val opp = QuantScannerEngine.analyzeAssetTimeframe(
-                            symbol = sym,
-                            timeframe = tf,
-                            ltfCandles = ltfRes.candles,
-                            htfCandles = htfCandles,
-                            dataSource = ltfRes.source,
-                            params = currentParams,
-                            scannedAtLabel = timeNowLabel
-                        )
-                        if (opp != null) {
-                            evaluatedList.add(opp)
-                        }
-                    }
-                }
-                _symbolFeedErrors.value = updatedErrors
-
-                val ranked = evaluatedList.sortedWith(
-                    compareByDescending<ScannerOpportunity> { opp ->
-                        val isGold = ohlcvRepo.isGoldSymbol(opp.symbol) || opp.symbol.equals("PAXG", ignoreCase = true)
-                        when {
-                            isGold && opp.direction != "NO_TRADE" -> 3
-                            opp.direction != "NO_TRADE" -> 2
-                            isGold -> 1
-                            else -> 0
-                        }
-                    }.thenByDescending { it.confluenceScore + ((it.backtestExpectancyR ?: 0.0) * 15.0) }
-                )
-
-                _scannerOpportunities.value = ranked
-                val activeCount = ranked.count { it.direction != "NO_TRADE" }
-                _scannerAuditStatus.value = if (ranked.isNotEmpty()) {
-                    val avgExp = ranked.mapNotNull { it.backtestExpectancyR }.takeIf { it.isNotEmpty() }?.average()
-                    val expText = if (avgExp != null) " • میانگین Expectancy: ${String.format(Locale.US, "%+.2fR", avgExp)}" else ""
-                    "اسکن ${activeSource.labelFa}: $activeCount موقعیت فعال (${ranked.size} تحلیل روی کندل بسته‌شده)$expText"
-                } else {
-                    "داده کندلی از ${activeSource.labelFa} دریافت نشد — منبع داده یا دسترسی شبکه را بررسی کنید."
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.w("QuantScanner", "MTF scanner error: ${e.message}")
-                _scannerAuditStatus.value = "خطا در اجرای اسکنر چندتایم‌فریمی: ${e.message ?: "نامشخص"}"
-            } finally {
-                _isScanning.value = false
-            }
-        }
-    }
-
-    fun clearBacktestLabState() {
-        backtestJob?.cancel()
-        backtestJob = null
-        _backtestLabState.value = BacktestLabState.Idle
-    }
-
-    fun runInteractiveBacktest(
-        symbol: String,
-        timeframe: String,
-        candleLimit: Int = 500,
-        minScoreThreshold: Int = 58,
-        atrMultiplier: Float = _params.value.atrMultiplier,
-        targetRr: Double = 2.0,
-        directionFilter: String = "ALL"
-    ) {
-        backtestJob?.cancel()
-        backtestJob = viewModelScope.launch(Dispatchers.IO) {
-            _backtestLabState.value = BacktestLabState.Loading
-            try {
-                val htfTf = QuantScannerEngine.htfFor(timeframe)
-                val safeLimit = candleLimit.coerceIn(150, 1000)
-                val usdtRef = currentUsdtTomanRate()
-                val activeSource = _selectedExchangeSource.value
-
-                val fetchedPair = kotlinx.coroutines.withTimeoutOrNull(25_000L) {
-                    coroutineScope {
-                        val ltfJob = async {
-                            ohlcvRepo.fetchOhlcvCandles(symbol, timeframe, safeLimit, usdtRef, activeSource)
-                        }
-                        val htfJob = async {
-                            ohlcvRepo.fetchOhlcvCandles(symbol, htfTf, minOf(600, safeLimit), usdtRef, activeSource)
-                        }
-                        ltfJob.await() to htfJob.await()
-                    }
-                }
-
-                if (fetchedPair == null) {
-                    _backtestLabState.value = BacktestLabState.Error(
-                        "زمان دریافت داده‌های تاریخی برای $symbol از ${activeSource.labelFa} به پایان رسید. لطفاً منبع داده یا اتصال شبکه را بررسی کنید."
-                    )
-                    return@launch
-                }
-
-                val (ltfRes, htfRes) = fetchedPair
-
-                if (ltfRes.isMissingApiKey) {
+                val ltfRes = candleMap[sym to tf] ?: continue
+                if (activeSource == ExchangeSource.TWELVE_DATA && ltfRes.isMissingApiKey) {
                     _missingTwelveDataKey.value = true
                 }
-
-                if (ltfRes.candles.size < 80) {
-                    val detail = ltfRes.errorMessage?.takeIf { it.isNotBlank() }
-                        ?: "داده کندلی کافی برای $symbol ($timeframe) از ${activeSource.labelFa} دریافت نشد (${ltfRes.candles.size} کندل)."
-                    _backtestLabState.value = BacktestLabState.Error(detail)
-                    return@launch
-                }
-
-                val p = _params.value
-                val spec = QuantScannerEngine.instrumentSpecFor(symbol)
-                val report = withContext(Dispatchers.Default) {
-                    QuantScannerEngine.runDetailedBacktest(
-                        symbol = symbol,
-                        timeframe = timeframe,
-                        ltfCandles = ltfRes.candles,
-                        htfCandles = htfRes.candles,
-                        dataSource = ltfRes.source,
-                        baseParams = p,
-                        minScoreThreshold = minScoreThreshold,
-                        atrMultiplier = atrMultiplier,
-                        targetRr = targetRr,
-                        directionFilter = directionFilter,
-                        initialEquity = p.accountBalance,
-                        riskPerTradePercent = p.riskPerTradePercent,
-                        roundTripCostBps = spec.defaultCostBps
-                    )
-                }
-
-                if (report == null) {
-                    _backtestLabState.value = BacktestLabState.Error("امکان اجرای بک‌تست روی تعداد کندل‌های فعلی وجود ندارد.")
+                if (ltfRes.candles.size < 40) {
+                    ltfRes.errorMessage?.let { msg -> updatedErrors[sym] = msg }
+                    continue
                 } else {
-                    _backtestLabState.value = BacktestLabState.Success(report)
+                    updatedErrors.remove(sym)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Log.e("QuantBacktest", "Interactive backtest error", t)
-                _backtestLabState.value = BacktestLabState.Error("خطا در اجرای بک‌تست: ${t.message ?: "نامشخص"}")
+                val htfTf = QuantScannerEngine.htfFor(tf)
+                val htfRes = candleMap[sym to htfTf]
+                val htfCandles = htfRes?.candles ?: emptyList()
+
+                val ltfMeta = ltfRes.metadata
+                val compatPair = if (htfRes != null && htfCandles.isNotEmpty()) {
+                    CandleValidator.checkLtfHtfCompatibility(
+                        ltfMeta = ltfMeta,
+                        htfMeta = htfRes.metadata
+                    )
+                } else {
+                    "" to ""
+                }
+                val isCompat = compatPair.first.isBlank()
+                val qualityAttr = DataQualityAttribution(
+                    marketType = ltfMeta?.marketType ?: GoldMarketType.UNAVAILABLE,
+                    priceBasis = ltfMeta?.priceBasis ?: PriceBasis.UNKNOWN,
+                    isProxy = ltfMeta?.isProxy ?: false,
+                    isLive = ltfMeta?.isLive ?: !ltfRes.isOffline,
+                    isCached = ltfRes.cacheStatus != CacheStateStatus.FRESH_LIVE &&
+                        ltfRes.cacheStatus != CacheStateStatus.NONE,
+                    isLtfHtfCompatible = isCompat,
+                    compatibilityWarning = compatPair.first
+                )
+
+                val opp = QuantScannerEngine.analyzeAssetTimeframe(
+                    symbol = sym,
+                    timeframe = tf,
+                    ltfCandles = ltfRes.candles,
+                    htfCandles = htfCandles,
+                    dataSource = ltfRes.source,
+                    params = currentParams,
+                    scannedAtLabel = timeNowLabel,
+                    qualityAttribution = qualityAttr,
+                    macroAlerts = if (ohlcvRepo.isGoldSymbol(sym)) _goldMacroAlerts.value else emptyList()
+                )
+                if (opp != null) {
+                    evaluatedList.add(opp)
+                }
             }
         }
+        _symbolFeedErrors.value = updatedErrors
+
+        val ranked = evaluatedList.sortedWith(
+            compareByDescending<ScannerOpportunity> { opp ->
+                val isGold = ohlcvRepo.isGoldSymbol(opp.symbol) || opp.symbol.equals("PAXG", ignoreCase = true)
+                when {
+                    isGold && opp.direction != "NO_TRADE" -> 3
+                    opp.direction != "NO_TRADE" -> 2
+                    isGold -> 1
+                    else -> 0
+                }
+            }.thenByDescending { it.confluenceScore + ((it.backtestExpectancyR ?: 0.0) * 15.0) }
+        )
+
+        _scannerOpportunities.value = ranked
+        val activeCount = ranked.count { it.direction != "NO_TRADE" }
+        _scannerAuditStatus.value = if (ranked.isNotEmpty()) {
+            val avgExp = ranked.mapNotNull { it.backtestExpectancyR }.takeIf { it.isNotEmpty() }?.average()
+            val expText = if (avgExp != null) " • میانگین Expectancy: ${String.format(Locale.US, "%+.2fR", avgExp)}" else ""
+            "اسکن ${activeSource.labelFa}: $activeCount موقعیت فعال (${ranked.size} تحلیل روی کندل بسته‌شده)$expText"
+        } else {
+            "داده کندلی از ${activeSource.labelFa} دریافت نشد — منبع داده یا دسترسی شبکه را بررسی کنید."
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        android.util.Log.w("QuantScanner", "MTF scanner error: ${e.message}")
+        _scannerAuditStatus.value = "خطا در اجرای اسکنر چندتایم‌فریمی: ${e.message ?: "نامشخص"}"
+    } finally {
+        _isScanning.value = false
     }
+}
+}
+
+fun clearBacktestLabState() {
+    backtestJob?.cancel()
+    backtestJob = null
+    _backtestLabState.value = BacktestLabState.Idle
+}
+
+fun runInteractiveBacktest(
+    symbol: String,
+    timeframe: String,
+    candleLimit: Int = 500,
+    minScoreThreshold: Int = 58,
+    atrMultiplier: Float = _params.value.atrMultiplier,
+    targetRr: Double = 2.0,
+    directionFilter: String = "ALL",
+    costModel: ExecutionCostModel? = null
+) {
+    backtestJob?.cancel()
+    backtestJob = viewModelScope.launch(Dispatchers.IO) {
+        _backtestLabState.value = BacktestLabState.Loading
+        try {
+            val htfTf = QuantScannerEngine.htfFor(timeframe)
+            val safeLimit = candleLimit.coerceIn(150, 2000)
+            val usdtRef = currentUsdtTomanRate()
+            val activeSource = _selectedExchangeSource.value
+
+            val fetchedPair = kotlinx.coroutines.withTimeoutOrNull(25_000L) {
+                coroutineScope {
+                    val ltfJob = async {
+                        ohlcvRepo.fetchOhlcvCandles(
+                            asset = symbol,
+                            interval = timeframe,
+                            limit = safeLimit,
+                            usdtTomanReference = usdtRef,
+                            sourceFilter = activeSource,
+                            allowHistoricalArchive = true
+                        )
+                    }
+                    val htfJob = async {
+                        ohlcvRepo.fetchOhlcvCandles(
+                            asset = symbol,
+                            interval = htfTf,
+                            limit = minOf(600, safeLimit),
+                            usdtTomanReference = usdtRef,
+                            sourceFilter = activeSource,
+                            allowHistoricalArchive = true
+                        )
+                    }
+                    ltfJob.await() to htfJob.await()
+                }
+            }
+
+            if (fetchedPair == null) {
+                _backtestLabState.value = BacktestLabState.Error(
+                    "زمان دریافت داده‌های تاریخی برای $symbol از ${activeSource.labelFa} به پایان رسید. لطفاً منبع داده یا اتصال شبکه را بررسی کنید."
+                )
+                return@launch
+            }
+
+            val (ltfRes, htfRes) = fetchedPair
+
+            if (ltfRes.isMissingApiKey) {
+                _missingTwelveDataKey.value = true
+            }
+
+            if (ltfRes.candles.size < 80) {
+                val detail = ltfRes.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: "داده کندلی کافی برای $symbol ($timeframe) از ${activeSource.labelFa} دریافت نشد (${ltfRes.candles.size} کندل)."
+                _backtestLabState.value = BacktestLabState.Error(detail)
+                return@launch
+            }
+
+            val p = _params.value
+            val spec = QuantScannerEngine.instrumentSpecFor(symbol, p.goldContractSpecOverride)
+            val report = withContext(Dispatchers.Default) {
+                QuantScannerEngine.runDetailedBacktest(
+                    symbol = symbol,
+                    timeframe = timeframe,
+                    ltfCandles = ltfRes.candles,
+                    htfCandles = htfRes.candles,
+                    dataSource = ltfRes.source,
+                    baseParams = p,
+                    minScoreThreshold = minScoreThreshold,
+                    atrMultiplier = atrMultiplier,
+                    targetRr = targetRr,
+                    directionFilter = directionFilter,
+                    initialEquity = p.accountBalance,
+                    riskPerTradePercent = p.riskPerTradePercent,
+                    roundTripCostBps = spec.defaultCostBps,
+                    costModel = costModel
+                )
+            }
+
+            if (report == null) {
+                _backtestLabState.value = BacktestLabState.Error("امکان اجرای بک‌تست روی تعداد کندل‌های فعلی وجود ندارد.")
+            } else {
+                _backtestLabState.value = BacktestLabState.Success(report)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            android.util.Log.e("QuantBacktest", "Interactive backtest error", t)
+            _backtestLabState.value = BacktestLabState.Error("خطا در اجرای بک‌تست: ${t.message ?: "نامشخص"}")
+        }
+    }
+}
 
     fun selectAsset(asset: String) {
         if (_selectedAsset.value != asset) {
@@ -1347,17 +1592,22 @@ class MarketDataViewModel : ViewModel() {
 
         if (closedLtf.size >= 40) {
             val closes = closedLtf.map { it.close }
-            val ema20 = QuantScannerEngine.emaSeries(closes, 20)
-            val ema50 = QuantScannerEngine.emaSeries(closes, min(50, closes.size))
-            val ema200 = QuantScannerEngine.emaSeries(closes, min(200, closes.size))
+            val ema20 = QuantScannerEngine.emaSeriesStrict(closes, 20)
+            val ema50 = QuantScannerEngine.emaSeriesStrict(closes, 50)
+            val ema200 = QuantScannerEngine.emaSeriesStrict(closes, 200)
             val rsi = QuantScannerEngine.wilderRsiSeries(closes, 14)
             val atr = QuantScannerEngine.wilderAtrSeries(closedLtf, 14)
             val adx = QuantScannerEngine.wilderAdxSeries(closedLtf, 14)
             val volRatio = QuantScannerEngine.volumeRatioSeries(closedLtf, 20)
             val swings = QuantScannerEngine.findConfirmedSwings(closedLtf, 3, 3)
 
-            val htfSource = if (closedHtf.size >= 25) closedHtf else closedLtf
-            val htfCtx = QuantScannerEngine.evaluateHtfContext(htfSource, htfTf)
+            // Strict HTF check: never fall back closedHtf to closedLtf!
+            val htfCtx = QuantScannerEngine.evaluateHtfContext(closedHtf, htfTf)
+            val isGoldAsset = ohlcvRepo.isGoldSymbol(_selectedAsset.value)
+            val volQuality = QuantScannerEngine.classifyVolumeDataQuality(
+                closedLtf,
+                isSpotFx = isGoldAsset && !_goldDiagnostics.value.isProxy
+            ).second
 
             val eval = QuantScannerEngine.evaluateBarConfluence(
                 candles = closedLtf,
@@ -1371,7 +1621,8 @@ class MarketDataViewModel : ViewModel() {
                 adx = adx,
                 volRatio = volRatio,
                 allSwings = swings,
-                params = currentParams
+                params = currentParams,
+                volumeQuality = volQuality
             )
 
             val grade = when {
@@ -1382,7 +1633,7 @@ class MarketDataViewModel : ViewModel() {
             }
             val recommendation = when {
                 eval.direction == "NO_TRADE" ->
-                    "بدون موقعیت معاملاتی (NO_TRADE) — عدم همگرایی کافی در ساختار فعلی (${htfCtx.timeframe.uppercase()} Bias: ${htfCtx.bias})"
+                    "بدون موقعیت معاملاتی (${eval.signalStatus.labelEn}) — ${eval.regime.labelFa} (${htfCtx.timeframe.uppercase()} Bias: ${htfCtx.bias})"
                 eval.score >= 76 ->
                     "ستاپ کوانتومی ${eval.playbook.name} (${eval.direction}) • ${eval.suggestedOrderType} با ATR=${String.format(Locale.US, "%.2f%%", eval.atrPct)}"
                 eval.score >= 56 ->
@@ -1411,7 +1662,13 @@ class MarketDataViewModel : ViewModel() {
                 invalidationValue = eval.invalidationPrice,
                 playbook = eval.playbook.name,
                 suggestedOrderType = eval.suggestedOrderType,
-                htfBias = "${htfCtx.timeframe.uppercase()} ${htfCtx.bias}"
+                htfBias = "${htfCtx.timeframe.uppercase()} ${htfCtx.bias}",
+                signalStatus = eval.signalStatus,
+                indicatorValidity = eval.indicatorValidity,
+                regime = eval.regime.labelFa,
+                marketStructureEvents = eval.structureEvents,
+                smcZones = eval.smcZones,
+                isProxyGold = isGoldAsset && _goldDiagnostics.value.isProxy
             )
             return
         }
@@ -1467,7 +1724,7 @@ class MarketDataViewModel : ViewModel() {
         val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
         val isToman = symbol.contains("IRT") || entryPrice.contains("تومان")
         val cleanPrice = parseNumericPrice(entryPrice) ?: 0.0
-        val spec = QuantScannerEngine.instrumentSpecFor(symbol)
+        val spec = QuantScannerEngine.instrumentSpecFor(symbol, _params.value.goldContractSpecOverride)
         val isGold = spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD
         val effectiveRiskPct = if (isGold) min(riskPercent, spec.beginnerMaxRiskPct) else riskPercent
         val riskAmount = balance * (effectiveRiskPct / 100.0)
@@ -1667,6 +1924,16 @@ class MarketDataViewModel : ViewModel() {
 
                 _candles.value = ltfRes.candles
                 _htfCandles.value = htfRes.candles
+
+                if (ohlcvRepo.isGoldSymbol(asset)) {
+                    val (compatFa, _) = CandleValidator.checkLtfHtfCompatibility(ltfRes.metadata, htfRes.metadata)
+                    _goldDiagnostics.value = ohlcvRepo.buildDiagnosticsFromFetchResult(
+                        requestedSymbol = asset,
+                        res = ltfRes,
+                        ltfHtfMismatch = compatFa
+                    )
+                }
+
                 if (!ltfRes.isOffline && ltfRes.candles.isNotEmpty()) {
                     _symbolFeedErrors.value = _symbolFeedErrors.value - asset
                     val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ltfRes.fetchedAtMs))
@@ -1688,7 +1955,7 @@ class MarketDataViewModel : ViewModel() {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                Log.w("MarketData", "Candle load error: ${e.message}")
+                android.util.Log.w("MarketData", "Candle load error: ${e.message}")
                 _candles.value = emptyList()
             } finally {
                 _isLoadingCandles.value = false

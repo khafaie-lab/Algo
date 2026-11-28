@@ -152,7 +152,7 @@ class ScalpingAndMetaTraderBridgeTest {
                         currentParams = StrategyParams(),
                         backtestState = BacktestLabState.Idle,
                         isFa = true,
-                        onRunBacktest = { sym, tf, _, _, _, _, _ ->
+                        onRunBacktest = { sym, tf, _, _, _, _, _, _ ->
                             lastRunSymbol = sym
                             lastRunTf = tf
                         },
@@ -291,13 +291,16 @@ class ScalpingAndMetaTraderBridgeTest {
         assertEquals(2650.20, snap.low24h, 1e-4)
         assertEquals(2650.60, snap.high24h, 1e-4)
 
+        val nowMs = System.currentTimeMillis()
+        val isoFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.000'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
         val candlesJson = buildString {
             append("[")
             for (i in 0 until 25) {
                 if (i > 0) append(",")
-                val min = (i * 3) % 60
-                val hr = 10 + (i * 3) / 60
-                val tsStr = String.format("2026-11-21T%02d:%02d:00.000Z", hr, min)
+                val ts = nowMs - (26 - i) * 180_000L
+                val tsStr = isoFmt.format(java.util.Date(ts))
                 val price = 2640.0 + i * 0.5
                 append("""{"time":"$tsStr","open":$price,"high":${price + 1.0},"low":${price - 0.5},"close":${price + 0.3},"tickVolume":${100 + i}}""")
             }
@@ -373,13 +376,16 @@ class ScalpingAndMetaTraderBridgeTest {
             MetaApiBridgeClient.normalizeBridgeBaseUrl("https://my-aws.trycloudflare.com/health")
         )
 
+        val nowMs = System.currentTimeMillis()
+        val isoFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.000'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
         val candlesJson = buildString {
             append("[")
             for (i in 0 until 25) {
                 if (i > 0) append(",")
-                val min = (i * 3) % 60
-                val hr = 9 + (i * 3) / 60
-                val tsStr = String.format("2026-11-21T%02d:%02d:00.000Z", hr, min)
+                val ts = nowMs - (26 - i) * 180_000L
+                val tsStr = isoFmt.format(java.util.Date(ts))
                 val p = 2655.0 + i * 0.4
                 append("""{"time":"$tsStr","open":$p,"high":${p + 0.8},"low":${p - 0.5},"close":${p + 0.2},"tickVolume":${80 + i}}""")
             }
@@ -405,7 +411,7 @@ class ScalpingAndMetaTraderBridgeTest {
                         """{"ok":true,"server":"AronMarkets-MT5","login":"5019283","terminalConnected":true}"""
                     }
                     url.contains("/price?") -> {
-                        """{"symbol":"XAUUSD","bid":2670.10,"ask":2670.50,"time":"2026-11-21T12:05:00.000Z"}"""
+                        """{"symbol":"XAUUSD","bid":2670.10,"ask":2670.50,"time":"${isoFmt.format(java.util.Date(nowMs))}"}"""
                     }
                     url.contains("/candles?") -> {
                         candlesJson
@@ -694,8 +700,10 @@ class ScalpingAndMetaTraderBridgeTest {
             }
         }
 
-        // TwelveData warning must not exist even when missingTwelveDataKey = true
-        assertTrue(composeRule.onAllNodes(androidx.compose.ui.test.hasText("TwelveData", substring = true)).fetchSemanticsNodes().isEmpty())
+        // No missing TwelveData API key warning banner must exist even when missingTwelveDataKey = true
+        assertTrue(composeRule.onAllNodes(androidx.compose.ui.test.hasText("TWELVE_DATA_API_KEY", substring = true)).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodes(androidx.compose.ui.test.hasText("کلید TwelveData", substring = true)).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodes(androidx.compose.ui.test.hasText("نیازمند کلید", substring = true)).fetchSemanticsNodes().isEmpty())
 
         // Switch to Analysis sub-tab
         composeRule.onNodeWithTag("chart_subtab_analysis").performScrollTo().performClick()

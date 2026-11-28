@@ -35,8 +35,11 @@ import com.example.TradingViewLiveChartCard
 import com.example.network.DataFreshnessState
 import com.example.network.ExchangeSource
 import com.example.network.FreshnessStatus
+import com.example.network.GoldDiagnosticsState
 import com.example.network.QuickExecutionStatus
+import com.example.quant.MacroEventAlert
 import com.example.quant.QuantScannerEngine
+import com.example.quant.SignalStatus
 import com.example.ui.theme.*
 import java.text.NumberFormat
 import java.util.Locale
@@ -50,6 +53,7 @@ fun ChartView(
     tomanPrice: String,
     change: String,
     candles: List<Candle>,
+    htfCandles: List<Candle> = emptyList(),
     isLoadingCandles: Boolean,
     chartType: String,
     chartTimeframe: String,
@@ -66,6 +70,9 @@ fun ChartView(
     activeFeedError: String? = null,
     missingTwelveDataKey: Boolean = false,
     quickExecutionStatus: QuickExecutionStatus = QuickExecutionStatus.Idle,
+    params: StrategyParams = StrategyParams(),
+    goldDiagnostics: GoldDiagnosticsState = GoldDiagnosticsState(),
+    goldMacroAlerts: List<MacroEventAlert> = emptyList(),
     onSelectExchangeSource: (ExchangeSource) -> Unit = {},
     onToggleChartEngine: (String) -> Unit = {},
     activeOpportunity: ScannerOpportunity? = null,
@@ -182,7 +189,7 @@ fun ChartView(
                 fontSize = 11.sp,
                 fontFamily = VazirmatnFontFamily
             )
-            ExchangeSource.entries.filter { it != ExchangeSource.TWELVE_DATA }.forEach { src ->
+            ExchangeSource.entries.forEach { src ->
                 val isSel = selectedExchangeSource == src
                 Box(
                     modifier = Modifier
@@ -208,9 +215,13 @@ fun ChartView(
         if (selectedAsset.contains("XAU", ignoreCase = true) || selectedAsset.equals("PAXG", ignoreCase = true)) {
             val goldSession = remember(selectedAsset) { QuantScannerEngine.evaluateGoldSession() }
             val sessionColor = when (goldSession.status) {
-                QuantScannerEngine.GoldSessionStatus.LONDON_NY_OVERLAP -> Amber400
+                QuantScannerEngine.GoldSessionStatus.LONDON_NY_OVERLAP,
+                QuantScannerEngine.GoldSessionStatus.DAILY_ROLLOVER_BREAK,
+                QuantScannerEngine.GoldSessionStatus.US_HOLIDAY_REDUCED_LIQ -> Amber400
                 QuantScannerEngine.GoldSessionStatus.WEEKEND_CLOSED -> IbkrRed
-                else -> IbkrGreen
+                QuantScannerEngine.GoldSessionStatus.LONDON,
+                QuantScannerEngine.GoldSessionStatus.NEW_YORK -> IbkrGreen
+                QuantScannerEngine.GoldSessionStatus.ASIA_LOW_LIQ -> IbkrBid
             }
             Row(
                 modifier = Modifier
@@ -223,18 +234,60 @@ fun ChartView(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isFa) "${goldSession.labelFa} • اسپرد کمتر / نوسان تمیز" else "${goldSession.labelEn}",
+                    text = if (isFa) "${goldSession.labelFa} • NY ${goldSession.nyTimeLabel}" else "${goldSession.labelEn} • NY ${goldSession.nyTimeLabel}",
                     color = sessionColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFamily = VazirmatnFontFamily
+                    fontFamily = VazirmatnFontFamily,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = if (isFa) "100oz/Lot" else "100oz/Lot",
+                    text = "${params.goldContractSpecOverride.contractSize.toInt()}oz/Lot",
                     color = IbkrTextSecondary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
                 )
+            }
+
+            if (goldDiagnostics.isProxy || selectedAsset.equals("PAXG", ignoreCase = true)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Amber400.copy(alpha = 0.14f))
+                        .border(1.dp, Amber400.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    val proxySym = goldDiagnostics.actualSourceSymbol.ifBlank { "PAXG/XAUT" }
+                    Text(
+                        text = if (isFa) "تحلیل طلای جانشین‌شده با $proxySym (توکن کریپتو — نه اسپات مستقیم XAU/USD)"
+                        else "Gold Proxy Analysis via $proxySym (Crypto token — NOT Spot XAU/USD)",
+                        color = Amber400,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                }
+            }
+
+            if (goldMacroAlerts.isNotEmpty()) {
+                val alert = goldMacroAlerts.first()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(IbkrRed.copy(alpha = 0.10f))
+                        .border(1.dp, IbkrRed.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "⚡ ${if (isFa) alert.messageFa else alert.messageEn}",
+                        color = Amber400,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                }
             }
         }
 
@@ -617,8 +670,11 @@ fun ChartView(
                     selectedAsset = selectedAsset,
                     chartTimeframe = chartTimeframe,
                     candles = candles,
+                    htfCandles = htfCandles,
                     isLoadingCandles = isLoadingCandles,
                     activeOpportunity = activeOpportunity,
+                    params = params,
+                    goldDiagnostics = goldDiagnostics,
                     isToman = isToman,
                     isFa = isFa,
                     onOpenRiskCalculator = onOpenRiskCalculator,
@@ -654,8 +710,11 @@ private fun ChartQuantAnalysisPanel(
     selectedAsset: String,
     chartTimeframe: String,
     candles: List<Candle>,
+    htfCandles: List<Candle>,
     isLoadingCandles: Boolean,
     activeOpportunity: ScannerOpportunity?,
+    params: StrategyParams,
+    goldDiagnostics: GoldDiagnosticsState,
     isToman: Boolean,
     isFa: Boolean,
     onOpenRiskCalculator: (ScannerOpportunity?) -> Unit,
@@ -663,20 +722,25 @@ private fun ChartQuantAnalysisPanel(
     onSendOrder: (ScannerOpportunity) -> Unit,
     onQuickExecute: (ScannerOpportunity) -> Unit
 ) {
-    val analysisSnapshot = remember(candles, selectedAsset, chartTimeframe) {
+    val analysisSnapshot = remember(candles, htfCandles, selectedAsset, chartTimeframe, params, goldDiagnostics) {
         val closed = QuantScannerEngine.dropUnclosedTrailingCandle(candles, chartTimeframe)
-        if (closed.size < 30) null
+        if (closed.size < 40) null
         else {
+            val htfTf = QuantScannerEngine.htfFor(chartTimeframe)
+            val closedHtf = QuantScannerEngine.dropUnclosedTrailingCandle(htfCandles, htfTf)
             val closes = closed.map { it.close }
-            val ema20 = QuantScannerEngine.emaSeries(closes, 20)
-            val ema50 = QuantScannerEngine.emaSeries(closes, min(50, closes.size))
-            val ema200 = QuantScannerEngine.emaSeries(closes, min(200, closes.size))
+            val ema20 = QuantScannerEngine.emaSeriesStrict(closes, 20)
+            val ema50 = QuantScannerEngine.emaSeriesStrict(closes, 50)
+            val ema200 = QuantScannerEngine.emaSeriesStrict(closes, 200)
             val rsi = QuantScannerEngine.wilderRsiSeries(closes, 14)
             val atr = QuantScannerEngine.wilderAtrSeries(closed, 14)
             val adx = QuantScannerEngine.wilderAdxSeries(closed, 14)
             val volRatio = QuantScannerEngine.volumeRatioSeries(closed, 20)
             val swings = QuantScannerEngine.findConfirmedSwings(closed, 3, 3)
-            val htfCtx = QuantScannerEngine.evaluateHtfContext(closed, QuantScannerEngine.htfFor(chartTimeframe))
+            // Strict HTF synchronization: NEVER pass LTF closed bars to evaluateHtfContext!
+            val htfCtx = QuantScannerEngine.evaluateHtfContext(closedHtf, htfTf)
+            val isSpotFx = selectedAsset.contains("XAU", ignoreCase = true) && !goldDiagnostics.isProxy
+            val (_, volQual) = QuantScannerEngine.classifyVolumeDataQuality(closed, isSpotFx = isSpotFx)
             val eval = QuantScannerEngine.evaluateBarConfluence(
                 candles = closed,
                 index = closed.lastIndex,
@@ -689,9 +753,10 @@ private fun ChartQuantAnalysisPanel(
                 adx = adx,
                 volRatio = volRatio,
                 allSwings = swings,
-                params = StrategyParams()
+                params = params,
+                volumeQuality = volQual
             )
-            Pair(eval, Triple(ema20.lastOrNull() ?: 0.0, ema50.lastOrNull() ?: 0.0, htfCtx))
+            Pair(eval, Triple(ema20.lastOrNull() ?: Double.NaN, ema50.lastOrNull() ?: Double.NaN, htfCtx))
         }
     }
 
@@ -748,8 +813,8 @@ private fun ChartQuantAnalysisPanel(
                         text = if (isLoadingCandles) {
                             if (isFa) "در حال دریافت کندل‌های لحظه‌ای برای محاسبه اندیکاتورها..." else "Loading live candles for indicator calculation..."
                         } else {
-                            if (isFa) "برای محاسبه دقیق EMA/RSI/ADX حداقل ۳۰ کندل بسته‌شده نیاز است (فعلاً ${candles.size} کندل)."
-                            else "At least 30 closed candles are required for Quant indicators (currently ${candles.size})."
+                            if (isFa) "برای محاسبه دقیق اندیکاتورها حداقل ۴۰ کندل بسته‌شده نیاز است (فعلاً ${candles.size} کندل)."
+                            else "At least 40 closed candles are required for Quant indicators (currently ${candles.size})."
                         },
                         color = IbkrTextSecondary,
                         fontSize = 11.sp,
@@ -764,11 +829,13 @@ private fun ChartQuantAnalysisPanel(
                     "SHORT" -> IbkrRed
                     else -> Amber400
                 }
-                val regimeLabel = when (eval.regime) {
-                    QuantScannerEngine.MarketRegime.TRENDING_BULL -> if (isFa) "روند صعودی (Bull Trend)" else "Bullish Trend"
-                    QuantScannerEngine.MarketRegime.TRENDING_BEAR -> if (isFa) "روند نزولی (Bear Trend)" else "Bearish Trend"
-                    QuantScannerEngine.MarketRegime.RANGING -> if (isFa) "بازار رنج / خنثی (Ranging)" else "Ranging"
+                val statusColor = when (eval.signalStatus) {
+                    SignalStatus.VALID_SIGNAL -> IbkrGreen
+                    SignalStatus.WAITING_FOR_CONFIRMATION -> Amber400
+                    SignalStatus.NO_TRADE -> IbkrTextSecondary
+                    SignalStatus.EXPIRED, SignalStatus.INVALIDATED, SignalStatus.DATA_UNAVAILABLE, SignalStatus.INSUFFICIENT_DATA -> IbkrRed
                 }
+                val regimeLabel = if (isFa) eval.regime.labelFa else eval.regime.labelEn
 
                 // Signal Summary Header
                 Row(
@@ -781,14 +848,30 @@ private fun ChartQuantAnalysisPanel(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "${eval.direction} • ${eval.playbook.name}",
-                            color = dirColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "${eval.direction} • ${eval.playbook.name}",
+                                color = dirColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(statusColor.copy(alpha = 0.2f))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (isFa) eval.signalStatus.labelFa else eval.signalStatus.labelEn,
+                                    color = statusColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = VazirmatnFontFamily
+                                )
+                            }
+                        }
                         Text(
                             text = regimeLabel,
                             color = IbkrTextSecondary,
@@ -805,12 +888,58 @@ private fun ChartQuantAnalysisPanel(
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "HTF: ${htfCtx.bias}",
-                            color = IbkrBid,
+                            text = if (!htfCtx.isAvailable) "HTF: UNAVAILABLE" else "HTF (${htfCtx.timeframe}): ${htfCtx.bias}",
+                            color = if (htfCtx.isAvailable) IbkrBid else Amber400,
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace
                         )
                     }
+                }
+
+                // Indicator & HTF Validity Notice (Strict non-fabrication disclosure)
+                eval.indicatorValidity?.let { validity ->
+                    if (!validity.ema50Valid || !validity.ema200Valid || !validity.htfAvailable) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Amber400.copy(alpha = 0.12f))
+                                .border(1.dp, Amber400.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "⚠️ ${validity.summaryFa}",
+                                color = Amber400,
+                                fontSize = 10.5.sp,
+                                fontFamily = VazirmatnFontFamily
+                            )
+                        }
+                    }
+                }
+
+                // 6 Orthogonal Group Breakdown & Disclaimer
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(IbkrSurfaceVariant)
+                        .border(1.dp, IbkrBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    val gb = eval.groupBreakdown
+                    Text(
+                        text = "Structure ${gb.marketStructureScore} • Liq/SMC ${gb.liquidityScore} • Trend ${gb.trendScore} • Mom ${gb.momentumScore} • Entry ${gb.entryQualityScore} • Cond ${gb.marketConditionsScore}",
+                        color = IbkrTextPrimary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = eval.scoringDisclaimerFa,
+                        color = IbkrTextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = VazirmatnFontFamily
+                    )
                 }
 
                 // Quantitative KPI Grid (EMA 20 vs 50, RSI, ADX, ATR%)
@@ -820,7 +949,7 @@ private fun ChartQuantAnalysisPanel(
                 ) {
                     QuantKpiBox(
                         title = "RSI (14)",
-                        value = String.format(Locale.US, "%.1f", eval.rsi),
+                        value = if (eval.rsi.isFinite()) String.format(Locale.US, "%.1f", eval.rsi) else "N/A",
                         valueColor = when {
                             eval.rsi >= 70.0 -> IbkrRed
                             eval.rsi <= 30.0 -> IbkrGreen
@@ -830,22 +959,74 @@ private fun ChartQuantAnalysisPanel(
                     )
                     QuantKpiBox(
                         title = "ADX (14)",
-                        value = String.format(Locale.US, "%.1f", eval.adx),
+                        value = if (eval.adx.isFinite()) String.format(Locale.US, "%.1f", eval.adx) else "N/A",
                         valueColor = if (eval.adx >= 22.0) IbkrGreen else IbkrTextSecondary,
                         modifier = Modifier.weight(1f)
                     )
                     QuantKpiBox(
                         title = "ATR %",
-                        value = String.format(Locale.US, "%.2f%%", eval.atrPct),
+                        value = if (eval.atrPct.isFinite()) String.format(Locale.US, "%.2f%%", eval.atrPct) else "N/A",
                         valueColor = Amber400,
                         modifier = Modifier.weight(1f)
                     )
+                    val ema20Valid = ema20Val.isFinite() && ema50Val.isFinite()
                     QuantKpiBox(
                         title = "EMA 20/50",
-                        value = if (ema20Val >= ema50Val) "BULL" else "BEAR",
-                        valueColor = if (ema20Val >= ema50Val) IbkrGreen else IbkrRed,
+                        value = when {
+                            !ema20Valid -> "N/A"
+                            ema20Val >= ema50Val -> "BULL"
+                            else -> "BEAR"
+                        },
+                        valueColor = when {
+                            !ema20Valid -> Amber400
+                            ema20Val >= ema50Val -> IbkrGreen
+                            else -> IbkrRed
+                        },
                         modifier = Modifier.weight(1f)
                     )
+                }
+
+                // Structure Events & SMC Zones Badges
+                if (eval.structureEvents.isNotEmpty() || eval.smcZones.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        eval.structureEvents.take(3).forEach { ev ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(IbkrBidBg)
+                                    .border(1.dp, IbkrBid.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = "${ev.type.name} (${ev.direction})",
+                                    color = IbkrBid,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        eval.smcZones.take(3).forEach { z ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Amber400.copy(alpha = 0.12f))
+                                    .border(1.dp, Amber400.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = "${if (isFa) z.labelFa else z.labelEn} (${z.touchCount}t)",
+                                    color = Amber400,
+                                    fontSize = 10.sp,
+                                    fontFamily = VazirmatnFontFamily
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Trade Plan Box (Entry / SL / TP1 / TP2 / R:R)

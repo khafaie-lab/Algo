@@ -29,18 +29,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.NobitexMarketItem
 import com.example.NobitexOrderBook
+import com.example.network.ApiKeyStatus
 import com.example.network.DataFreshnessState
 import com.example.network.ExchangeSource
 import com.example.network.FreshnessStatus
+import com.example.network.GoldDiagnosticsState
+import com.example.network.GoldMarketType
+import com.example.quant.MacroEventAlert
 import com.example.quant.QuantScannerEngine
 import com.example.ui.theme.*
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Watchlist View matching IBKR institutional tabular style.
- * Displays a global Exchange Source selector, Gold session status, live Data Freshness banner,
- * real 24H High/Low and OrderBook Spread, and explicit unavailability warnings without fabricated fallbacks.
+ * Displays a global Exchange Source selector, DST-aware Gold session status, US Macro Calendar alerts,
+ * XAU/USD Data Diagnostics & Quality Provenance, Dukascopy CSV/JSON archive import, and live orderbook/OHLCV.
  */
 @Composable
 fun MarketView(
@@ -53,12 +60,18 @@ fun MarketView(
     selectedExchangeSource: ExchangeSource = ExchangeSource.AUTO,
     symbolFeedErrors: Map<String, String> = emptyMap(),
     missingTwelveDataKey: Boolean = false,
+    goldDiagnostics: GoldDiagnosticsState = GoldDiagnosticsState(),
+    isTestingGoldConnection: Boolean = false,
+    dukascopyImportMessage: String? = null,
+    goldMacroAlerts: List<MacroEventAlert> = emptyList(),
     onSelectExchangeSource: (ExchangeSource) -> Unit = {},
     onOpenAddCrypto: () -> Unit = {},
     onSelectAsset: (String) -> Unit,
     onNavigateToChart: (String) -> Unit,
     onOpenOrderBook: (String) -> Unit,
-    onQuickOrder: (String) -> Unit
+    onQuickOrder: (String) -> Unit,
+    onTestGoldConnection: () -> Unit = {},
+    onImportDukascopyFile: () -> Unit = {}
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedListTab by remember { mutableStateOf("Favorites") } // Favorites, Gold, Crypto, Toman
@@ -180,7 +193,7 @@ fun MarketView(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                ExchangeSource.entries.filter { it != ExchangeSource.TWELVE_DATA }.forEach { source ->
+                ExchangeSource.entries.forEach { source ->
                     val isSel = selectedExchangeSource == source
                     Box(
                         modifier = Modifier
@@ -205,38 +218,246 @@ fun MarketView(
             }
         }
 
-        // 0.2 Gold Market Session Status Pill
+        // 0.2 Gold Market Session Status Pill (7 DST-aware institutional session states)
         val goldSessionColor = when (goldSession.status) {
             QuantScannerEngine.GoldSessionStatus.LONDON_NY_OVERLAP -> Amber400
             QuantScannerEngine.GoldSessionStatus.LONDON,
             QuantScannerEngine.GoldSessionStatus.NEW_YORK -> IbkrGreen
             QuantScannerEngine.GoldSessionStatus.ASIA_LOW_LIQ -> IbkrBid
+            QuantScannerEngine.GoldSessionStatus.DAILY_ROLLOVER_BREAK,
+            QuantScannerEngine.GoldSessionStatus.US_HOLIDAY_REDUCED_LIQ -> Amber400
             QuantScannerEngine.GoldSessionStatus.WEEKEND_CLOSED -> IbkrRed
         }
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .background(goldSessionColor.copy(alpha = 0.10f))
                 .border(1.dp, goldSessionColor.copy(alpha = 0.40f), RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Text(
-                text = if (isFa) "اونس طلا (XAU/USD): ${goldSession.labelFa}" else "Gold Session: ${goldSession.labelEn}",
-                color = goldSessionColor,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = VazirmatnFontFamily,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = if (isFa) "ریسک تازه‌کار ≤ ۰.۵٪" else "Risk Cap 0.5%",
-                color = IbkrTextSecondary,
-                fontSize = 11.sp,
-                fontFamily = VazirmatnFontFamily
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isFa) "طلا (XAU/USD): ${goldSession.labelFa}" else "Gold Session: ${goldSession.labelEn}",
+                    color = goldSessionColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = VazirmatnFontFamily,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (isFa) "ریسک تازه‌کار ≤ ۰.۵٪" else "Risk Cap 0.5%",
+                    color = IbkrTextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = VazirmatnFontFamily
+                )
+            }
+            if (goldSession.nyTimeLabel.isNotBlank() || goldSession.londonTimeLabel.isNotBlank()) {
+                Text(
+                    text = "NY: ${goldSession.nyTimeLabel} • LDN: ${goldSession.londonTimeLabel}",
+                    color = IbkrTextSecondary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        // 0.25 US Macro Calendar Proximity Alert Banner
+        if (goldMacroAlerts.isNotEmpty()) {
+            val topAlert = goldMacroAlerts.first()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Amber400.copy(alpha = 0.14f))
+                    .border(1.dp, Amber400.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Filled.NotificationsActive, contentDescription = null, tint = Amber400, modifier = Modifier.size(15.dp))
+                Text(
+                    text = if (isFa) "هشدار خبر اقتصادی طلا: ${topAlert.messageFa}" else "Gold Macro Alert: ${topAlert.messageEn}",
+                    color = Amber400,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = VazirmatnFontFamily
+                )
+            }
+        }
+
+        // 0.28 Collapsible XAUUSD DATA DIAGNOSTICS Panel
+        var showDiagnostics by remember { mutableStateOf(false) }
+        val diagBorderColor = when {
+            goldDiagnostics.isProxy -> Amber400
+            goldDiagnostics.freshnessStatus == FreshnessStatus.LIVE -> IbkrGreen
+            else -> IbkrBid
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("xauusd_diagnostics_card")
+                .clip(RoundedCornerShape(10.dp))
+                .background(IbkrSurface)
+                .border(1.dp, diagBorderColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showDiagnostics = !showDiagnostics },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isFa) "XAUUSD DATA DIAGNOSTICS • تشخیص کیفیت داده طلا" else "XAUUSD DATA DIAGNOSTICS",
+                        color = diagBorderColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "${goldDiagnostics.actualSourceSymbol} • ${goldDiagnostics.sourceProvider} • ${if (isFa) goldDiagnostics.marketType.labelFa else goldDiagnostics.marketType.labelEn}",
+                        color = IbkrTextSecondary,
+                        fontSize = 10.5.sp,
+                        fontFamily = VazirmatnFontFamily
+                    )
+                }
+                Icon(
+                    imageVector = if (showDiagnostics) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (isFa) "باز و بسته کردن تشخیص داده طلا" else "Toggle Gold Diagnostics",
+                    tint = diagBorderColor
+                )
+            }
+
+            if (goldDiagnostics.isProxy) {
+                Text(
+                    text = if (isFa) "⚠️ ${goldDiagnostics.proxyNoticeFa.ifBlank { "داده فعلی طلا از توکن جانشین XAUT/PAXG تامین شده است، نه اسپات مستقیم XAU/USD." }}"
+                    else "⚠️ ${goldDiagnostics.proxyNoticeEn.ifBlank { "Using Crypto Proxy (XAUT/PAXG), NOT Spot XAU/USD." }}",
+                    color = Amber400,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = VazirmatnFontFamily
+                )
+            }
+
+            AnimatedVisibility(visible = showDiagnostics) {
+                val utcFmt = remember {
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("UTC")
+                    }
+                }
+                val lastCandleUtc = if (goldDiagnostics.lastCandleTimestampUtcMs > 0L) {
+                    utcFmt.format(Date(goldDiagnostics.lastCandleTimestampUtcMs))
+                } else "--"
+                val isGoldLive = goldDiagnostics.freshnessStatus == FreshnessStatus.LIVE &&
+                    goldDiagnostics.marketType != GoldMarketType.HISTORICAL_ARCHIVE
+                val liveVsArchiveLabel = when {
+                    goldDiagnostics.marketType == GoldMarketType.HISTORICAL_ARCHIVE ->
+                        if (isFa) "آرشیو تاریخی (غيرزنده)" else "Historical Archive (Not Live)"
+                    isGoldLive -> if (isFa) "زنده (Live)" else "Live"
+                    goldDiagnostics.cacheStatus == com.example.network.CacheStateStatus.STALE_ON_ERROR ->
+                        if (isFa) "کش منقضی (Stale)" else "Stale Cache"
+                    else -> if (isFa) "آفلاین / ناموجود" else "Offline / Unavailable"
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    HorizontalDivider(color = IbkrBorder)
+                    DiagnosticRow("Requested / Actual", "${goldDiagnostics.requestedSymbol} → ${goldDiagnostics.actualSourceSymbol}")
+                    DiagnosticRow("Provider / Market", "${goldDiagnostics.sourceProvider} (${if (isFa) goldDiagnostics.marketType.labelFa else goldDiagnostics.marketType.labelEn})")
+                    DiagnosticRow("Price Basis / Proxy", "${goldDiagnostics.priceBasis.name} • Proxy=${goldDiagnostics.isProxy}")
+                    DiagnosticRow("Feed State", "$liveVsArchiveLabel • ${if (isFa) goldDiagnostics.cacheStatus.labelFa else goldDiagnostics.cacheStatus.labelEn}")
+                    DiagnosticRow("API Key Status", if (isFa) goldDiagnostics.apiKeyStatus.labelFa else goldDiagnostics.apiKeyStatus.labelEn)
+                    DiagnosticRow("Candles / Gaps", "Rx ${goldDiagnostics.receivedCandleCount} / Valid ${goldDiagnostics.validCandleCount} • Gaps ${goldDiagnostics.gapCount}")
+                    DiagnosticRow("Last Candle UTC", "$lastCandleUtc (${goldDiagnostics.dataLatencyMs}ms)")
+                    if (goldDiagnostics.dukascopyLoadedCount > 0) {
+                        DiagnosticRow("Dukascopy Archive", "${goldDiagnostics.dukascopyLoadedCount} bars (${goldDiagnostics.dukascopyTimeframe})")
+                    }
+                    if (goldDiagnostics.ltfHtfMismatchNotice.isNotBlank()) {
+                        Text(
+                            text = "⚠️ ${goldDiagnostics.ltfHtfMismatchNotice}",
+                            color = Amber400,
+                            fontSize = 10.5.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
+                    if (goldDiagnostics.lastErrorMessage.isNotBlank()) {
+                        Text(
+                            text = "⛔ ${goldDiagnostics.lastErrorMessage}",
+                            color = IbkrRed,
+                            fontSize = 10.5.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
+                    if (goldDiagnostics.lastTestResultMessage.isNotBlank()) {
+                        Text(
+                            text = goldDiagnostics.lastTestResultMessage,
+                            color = if (goldDiagnostics.lastTestSucceeded == true) IbkrGreen else Amber400,
+                            fontSize = 10.5.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
+                    if (!dukascopyImportMessage.isNullOrBlank()) {
+                        Text(
+                            text = dukascopyImportMessage,
+                            color = IbkrBid,
+                            fontSize = 10.5.sp,
+                            fontFamily = VazirmatnFontFamily
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onTestGoldConnection,
+                            enabled = !isTestingGoldConnection,
+                            shape = RoundedCornerShape(8.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, IbkrBid.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("test_gold_connection_button")
+                        ) {
+                            Text(
+                                text = if (isTestingGoldConnection) (if (isFa) "در حال تست..." else "Testing...")
+                                else (if (isFa) "تست اتصال طلا" else "Test Gold Feed"),
+                                color = IbkrBid,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = VazirmatnFontFamily
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onImportDukascopyFile,
+                            shape = RoundedCornerShape(8.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Amber400.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("import_dukascopy_button")
+                        ) {
+                            Text(
+                                text = if (isFa) "ایمپورت Dukascopy" else "Import Dukascopy",
+                                color = Amber400,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = VazirmatnFontFamily
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // 0.3 Pinned Exchange Symbol Error Banners (TwelveData warning removed for keyless Gold)
@@ -452,15 +673,20 @@ fun MarketView(
                                 }
                                 val rowFeedLabel = when {
                                     isToman -> "NOBITEX • IRT"
-                                    item.symbol.contains("XAU", ignoreCase = true) -> when (selectedExchangeSource) {
-                                        ExchangeSource.META_API -> "ARONMARKETS MT5 • oz"
-                                        ExchangeSource.TWELVE_DATA -> "TWELVE DATA • oz"
-                                        ExchangeSource.OKX -> "OKX GOLD • XAUT (24/7)"
-                                        ExchangeSource.BINANCE -> "BINANCE GOLD • PAXG (24/7)"
-                                        ExchangeSource.BYBIT -> "BYBIT GOLD • XAUT (24/7)"
-                                        ExchangeSource.KUCOIN -> "KUCOIN GOLD • PAXG (24/7)"
-                                        else -> if (isFa) "طلای ۲۴/۷ • XAUT/PAXG" else "GOLD 24/7 • XAUT/PAXG"
+                                    item.symbol.contains("XAU", ignoreCase = true) -> when {
+                                        goldDiagnostics.isProxy -> if (isFa) "طلای جانشین (Proxy) • ${goldDiagnostics.actualSourceSymbol}" else "GOLD PROXY • ${goldDiagnostics.actualSourceSymbol}"
+                                        selectedExchangeSource == ExchangeSource.META_API -> "MT5 BROKER • XAUUSD (CFD)"
+                                        selectedExchangeSource == ExchangeSource.TWELVE_DATA -> "TWELVE DATA • XAU/USD Spot"
+                                        selectedExchangeSource == ExchangeSource.OANDA -> "OANDA v20 • XAU_USD"
+                                        selectedExchangeSource == ExchangeSource.DUKASCOPY -> "DUKASCOPY • Historical Archive"
+                                        selectedExchangeSource == ExchangeSource.OKX -> "PROXY GOLD • OKX XAUT"
+                                        selectedExchangeSource == ExchangeSource.BINANCE -> "PROXY GOLD • BINANCE PAXG"
+                                        selectedExchangeSource == ExchangeSource.BYBIT -> "PROXY GOLD • BYBIT XAUT"
+                                        selectedExchangeSource == ExchangeSource.KUCOIN -> "PROXY GOLD • KUCOIN PAXG"
+                                        else -> "${goldDiagnostics.sourceProvider} • ${goldDiagnostics.actualSourceSymbol}"
                                     }
+                                    item.symbol.equals("PAXG", ignoreCase = true) || item.symbol.equals("XAUT", ignoreCase = true) ->
+                                        if (isFa) "توکن طلای کریپتو (Proxy)" else "CRYPTO GOLD PROXY"
                                     selectedExchangeSource == ExchangeSource.AUTO -> "GLOBAL SPOT • USDT"
                                     else -> "${selectedExchangeSource.labelEn.uppercase()} • USDT"
                                 }
@@ -746,6 +972,29 @@ fun IbkrMiniSparkline(
             path = linePath,
             color = strokeColor,
             style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx())
+        )
+    }
+}
+
+@Composable
+private fun DiagnosticRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = IbkrTextSecondary,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = value,
+            color = IbkrTextPrimary,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace
         )
     }
 }

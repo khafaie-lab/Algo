@@ -109,7 +109,7 @@ class BacktestLabUiTest {
                         currentParams = StrategyParams(),
                         backtestState = labState,
                         isFa = true,
-                        onRunBacktest = { _, _, _, _, _, _, _ -> retried = true },
+                        onRunBacktest = { _, _, _, _, _, _, _, _ -> retried = true },
                         onCancelBacktest = { cancelled = true },
                         onApplyParams = { _, _ -> },
                         onDismiss = {}
@@ -254,7 +254,7 @@ class BacktestLabUiTest {
                         currentParams = StrategyParams(),
                         backtestState = BacktestLabState.Success(zeroTradeReport),
                         isFa = true,
-                        onRunBacktest = { _, _, _, _, _, _, _ -> },
+                        onRunBacktest = { _, _, _, _, _, _, _, _ -> },
                         onApplyParams = { _, _ -> },
                         onDismiss = { dismissed = true }
                     )

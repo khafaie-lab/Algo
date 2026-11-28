@@ -35,6 +35,9 @@ import com.example.FrostedGlassCard
 import com.example.ScannerOpportunity
 import com.example.network.ExchangeSource
 import com.example.network.QuickExecutionStatus
+import com.example.network.VolumeDataQuality
+import com.example.quant.MacroEventAlert
+import com.example.quant.SignalStatus
 import com.example.ui.theme.*
 import java.util.Locale
 
@@ -50,6 +53,7 @@ fun ScannerView(
     goldFeedError: String? = null,
     missingTwelveDataKey: Boolean = false,
     quickExecutionStatus: QuickExecutionStatus = QuickExecutionStatus.Idle,
+    goldMacroAlerts: List<MacroEventAlert> = emptyList(),
     onSelectTimeframe: (String) -> Unit,
     onSelectDirection: (String) -> Unit = {},
     onRescan: () -> Unit,
@@ -222,6 +226,26 @@ fun ScannerView(
                             text = "⚠️ XAU/USD: $goldFeedError",
                             color = AppBearish,
                             fontSize = 11.sp,
+                            fontFamily = MinimalPersianFontFamily
+                        )
+                    }
+                }
+
+                if (goldMacroAlerts.isNotEmpty()) {
+                    val topMacro = goldMacroAlerts.first()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Amber400.copy(alpha = 0.14f))
+                            .border(1.dp, Amber400.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "⚡ ${if (isFa) topMacro.messageFa else topMacro.messageEn}",
+                            color = Amber400,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                             fontFamily = MinimalPersianFontFamily
                         )
                     }
@@ -557,10 +581,31 @@ fun ScannerView(
                                             fontFamily = FontFamily.Monospace
                                         )
                                     }
+                                    if (opp.regimeLabel.isNotBlank()) {
+                                        Text(
+                                            text = opp.regimeLabel,
+                                            color = AppTextSecondary,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = MinimalPersianFontFamily
+                                        )
+                                    }
                                 }
                             }
 
                             Column(horizontalAlignment = Alignment.End) {
+                                val stColor = when (opp.signalStatus) {
+                                    SignalStatus.VALID_SIGNAL -> AppBullish
+                                    SignalStatus.WAITING_FOR_CONFIRMATION -> Amber400
+                                    SignalStatus.NO_TRADE -> AppTextSecondary
+                                    SignalStatus.EXPIRED, SignalStatus.INVALIDATED, SignalStatus.DATA_UNAVAILABLE, SignalStatus.INSUFFICIENT_DATA -> AppBearish
+                                }
+                                Text(
+                                    text = if (isFa) opp.signalStatus.labelFa else opp.signalStatus.labelEn,
+                                    color = stColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = MinimalPersianFontFamily
+                                )
                                 Text(
                                     opp.grade,
                                     color = accentColor,
@@ -577,7 +622,129 @@ fun ScannerView(
                             }
                         }
 
-                        if (opp.sessionBadge.isNotBlank() || opp.atrSpikeRatio >= 2.2 || !opp.isVolumeAvailable) {
+                        // Data Provenance, Proxy, LTF/HTF Compatibility & Indicator Validity Pills
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (opp.isProxyGold) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Amber400.copy(alpha = 0.16f))
+                                        .border(1.dp, Amber400.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = if (isFa) "طلای جانشین (Proxy)" else "Proxy Gold (PAXG/XAUT)",
+                                        color = Amber400,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = MinimalPersianFontFamily
+                                    )
+                                }
+                            }
+                            if (opp.marketTypeLabel.isNotBlank() || opp.priceBasisLabel.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(AppSurfaceVariant)
+                                        .border(1.dp, AppBorder, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "${opp.marketTypeLabel} • ${opp.priceBasisLabel}",
+                                        color = AppTextSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = MinimalPersianFontFamily
+                                    )
+                                }
+                            }
+                            if (!opp.isLtfHtfCompatible && opp.compatibilityWarning.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(AppBearish.copy(alpha = 0.14f))
+                                        .border(1.dp, AppBearish.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "⚠️ ${opp.compatibilityWarning}",
+                                        color = AppBearish,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = MinimalPersianFontFamily
+                                    )
+                                }
+                            }
+                            if (!opp.isHtfAvailable) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Amber400.copy(alpha = 0.14f))
+                                        .border(1.dp, Amber400.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "HTF: UNAVAILABLE",
+                                        color = Amber400,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                            if (!opp.isEma50Valid || !opp.isEma200Valid) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(AppSurfaceVariant)
+                                        .border(1.dp, Amber400.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = buildString {
+                                            if (!opp.isEma50Valid) append("EMA50 N/A ")
+                                            if (!opp.isEma200Valid) append("EMA200 N/A")
+                                        }.trim(),
+                                        color = Amber400,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                            val volLabel = when (opp.volumeDataQuality) {
+                                VolumeDataQuality.VALID_REAL -> if (isFa) "حجم واقعی" else "Real Vol"
+                                VolumeDataQuality.TICK_ONLY -> if (isFa) "تیک‌حجم" else "Tick Vol"
+                                VolumeDataQuality.MISSING_OR_ZERO -> if (isFa) "بدون حجم" else "No Vol"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(AppSurfaceVariant)
+                                    .border(1.dp, AppBorder, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = volLabel,
+                                    color = AppTextSecondary,
+                                    fontSize = 10.5.sp,
+                                    fontFamily = MinimalPersianFontFamily
+                                )
+                            }
+                        }
+
+                        if (opp.macroAlertSummary.isNotBlank()) {
+                            Text(
+                                text = "⚡ ${opp.macroAlertSummary}",
+                                color = Amber400,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = MinimalPersianFontFamily
+                            )
+                        }
+
+                        if (opp.sessionBadge.isNotBlank() || opp.atrSpikeRatio >= 2.2) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -615,22 +782,6 @@ fun ScannerView(
                                             color = AppBearish,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
-                                            fontFamily = MinimalPersianFontFamily
-                                        )
-                                    }
-                                }
-                                if (!opp.isVolumeAvailable) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(AppAccent.copy(alpha = 0.12f))
-                                            .border(1.dp, AppAccent.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    ) {
-                                        Text(
-                                            text = if (isFa) "تحلیل پرایس‌اکشن اسپات FX" else "FX Spot Price-Action Mode",
-                                            color = AppAccent,
-                                            fontSize = 11.sp,
                                             fontFamily = MinimalPersianFontFamily
                                         )
                                     }
@@ -824,6 +975,31 @@ fun ScannerView(
                                             color = AppBullish,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
+                                            fontFamily = MinimalPersianFontFamily
+                                        )
+                                    }
+                                }
+
+                                val gb = opp.groupBreakdown
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(AppSurfaceVariant)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Structure ${gb.marketStructureScore} • Liq ${gb.liquidityScore} • Trend ${gb.trendScore} • Mom ${gb.momentumScore} • Entry ${gb.entryQualityScore} • Cond ${gb.marketConditionsScore}",
+                                        color = AppText,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    if (opp.invalidationReason.isNotBlank()) {
+                                        Text(
+                                            text = opp.invalidationReason,
+                                            color = AppBearish,
+                                            fontSize = 10.5.sp,
                                             fontFamily = MinimalPersianFontFamily
                                         )
                                     }

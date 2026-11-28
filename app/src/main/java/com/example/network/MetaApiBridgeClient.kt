@@ -339,7 +339,11 @@ class MetaApiBridgeClient(
                 if (!resp.isSuccessful) {
                     val stale = tickerCache[cacheKey]?.snapshot
                     if (resp.code == 429 && stale != null && stale.lastUsdt > 0.0) {
-                        return@withContext stale.copy(source = "$sourceLabel (Cache)")
+                        return@withContext stale.copy(
+                            source = "$sourceLabel (Stale Cache)",
+                            isStale = true,
+                            isRateLimited = true
+                        )
                     }
                     return@withContext GlobalTickerSnapshot(
                         lastUsdt = 0.0,
@@ -370,7 +374,8 @@ class MetaApiBridgeClient(
             }
         } catch (e: Exception) {
             tickerCache[cacheKey]?.snapshot?.takeIf { it.lastUsdt > 0.0 }?.copy(
-                source = "$sourceLabel (Cache)",
+                source = "$sourceLabel (Stale Cache)",
+                isStale = true,
                 errorMessage = e.message
             ) ?: GlobalTickerSnapshot(
                 lastUsdt = 0.0,
@@ -444,7 +449,13 @@ class MetaApiBridgeClient(
                     val errMsg = parseMetaApiErrorMessage(bodyStr, resp.code, cleanSymbol)
                     val stale = candlesCache[cacheKey]?.result
                     if (stale != null && stale.candles.isNotEmpty()) {
-                        return@withContext stale.copy(source = "$sourceLabel (Cache)", errorMessage = errMsg)
+                        return@withContext stale.copy(
+                            source = "$sourceLabel (Stale Cache)",
+                            isOffline = true,
+                            isStale = true,
+                            isRateLimited = resp.code == 429,
+                            errorMessage = errMsg
+                        )
                     }
                     return@withContext OhlcvFetchResult(
                         candles = emptyList(),
@@ -478,7 +489,12 @@ class MetaApiBridgeClient(
         } catch (e: Exception) {
             val stale = candlesCache[cacheKey]?.result
             if (stale != null && stale.candles.isNotEmpty()) {
-                return@withContext stale.copy(source = "$sourceLabel (Cache)", errorMessage = e.message)
+                return@withContext stale.copy(
+                    source = "$sourceLabel (Stale Cache)",
+                    isOffline = true,
+                    isStale = true,
+                    errorMessage = e.message
+                )
             }
             OhlcvFetchResult(
                 candles = emptyList(),
@@ -584,7 +600,8 @@ class MetaApiBridgeClient(
             }
         } catch (e: Exception) {
             tickerCache[cacheKey]?.snapshot?.takeIf { it.lastUsdt > 0.0 }?.copy(
-                source = "$sourceLabel (Cache)",
+                source = "$sourceLabel (Stale Cache)",
+                isStale = true,
                 errorMessage = e.message
             ) ?: GlobalTickerSnapshot(
                 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -640,7 +657,11 @@ class MetaApiBridgeClient(
                 if (!resp.isSuccessful) {
                     val stale = candlesCache[cacheKey]?.result
                     if (stale != null && stale.candles.isNotEmpty()) {
-                        return@withContext stale.copy(source = "$sourceLabel (Cache)")
+                        return@withContext stale.copy(
+                            source = "$sourceLabel (Stale Cache)",
+                            isOffline = true,
+                            isStale = true
+                        )
                     }
                     return@withContext OhlcvFetchResult(
                         candles = emptyList(),
@@ -672,7 +693,12 @@ class MetaApiBridgeClient(
         } catch (e: Exception) {
             val stale = candlesCache[cacheKey]?.result
             if (stale != null && stale.candles.isNotEmpty()) {
-                return@withContext stale.copy(source = "$sourceLabel (Cache)", errorMessage = e.message)
+                return@withContext stale.copy(
+                    source = "$sourceLabel (Stale Cache)",
+                    isOffline = true,
+                    isStale = true,
+                    errorMessage = e.message
+                )
             }
             OhlcvFetchResult(
                 candles = emptyList(),
@@ -896,6 +922,68 @@ class MetaApiBridgeClient(
             }
             429 -> "محدودیت نرخ لحظه‌ای MetaApi (Rate Limit). چند ثانیه بعد دوباره تلاش کنید."
             else -> if (serverMsg.isNotBlank()) "خطای MetaApi ($code): $serverMsg" else "خطای MetaApi: HTTP $code"
+        }
+    }
+
+    data class BrokerSymbolSpecification(
+        val symbol: String,
+        val contractSize: Double,
+        val tickSize: Double,
+        val tickValue: Double,
+        val minVolume: Double,
+        val maxVolume: Double,
+        val volumeStep: Double,
+        val profitCurrency: String
+    )
+
+    suspend fun fetchSymbolSpecification(
+        config: MetaTraderBridgeConfig,
+        brokerSymbol: String
+    ): BrokerSymbolSpecification? = withContext(Dispatchers.IO) {
+        val cleanSym = brokerSymbol.trim()
+        if (cleanSym.isBlank()) return@withContext null
+        try {
+            val encodedSym = URLEncoder.encode(cleanSym, "UTF-8").replace("+", "%20")
+            val reqBuilder = if (config.hasSelfHostedBridge) {
+                val baseUrl = normalizeBridgeBaseUrl(config.webhookUrl)
+                val b = Request.Builder().url("$baseUrl/spec?symbol=$encodedSym").header("Accept", "application/json").get()
+                if (config.bridgeSecret.isNotBlank()) b.header("X-Bridge-Key", config.bridgeSecret.trim())
+                b
+            } else if (config.hasMetaApiCredentials) {
+                val region = resolveRegion(config).getOrNull() ?: return@withContext null
+                val cleanAcct = config.metaApiAccountId.trim()
+                val cleanToken = config.metaApiToken.trim()
+                val url = "https://mt-client-api-v1.$region.agiliumtrade.ai/users/current/accounts/$cleanAcct/symbols/$encodedSym/specification"
+                Request.Builder().url(url).header("Accept", "application/json").header("auth-token", cleanToken).get()
+            } else {
+                return@withContext null
+            }
+
+            marketDataClient().newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val json = JSONObject(resp.body?.string().orEmpty())
+                val contractSize = json.optDouble("contractSize", Double.NaN).takeIf { it.isFinite() && it > 0.0 } ?: return@withContext null
+                val tickSize = json.optDouble("tickSize", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                    ?: json.optDouble("point", 0.01).takeIf { it.isFinite() && it > 0.0 } ?: 0.01
+                val minVol = json.optDouble("minVolume", 0.01).takeIf { it.isFinite() && it > 0.0 } ?: 0.01
+                val maxVol = json.optDouble("maxVolume", 100.0).takeIf { it.isFinite() && it > minVol } ?: 100.0
+                val step = json.optDouble("volumeStep", 0.01).takeIf { it.isFinite() && it > 0.0 } ?: 0.01
+                val tickVal = json.optDouble("tickValue", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                    ?: (contractSize * tickSize)
+                val profitCcy = json.optString("profitCurrency").ifBlank { "USD" }
+                BrokerSymbolSpecification(
+                    symbol = cleanSym,
+                    contractSize = contractSize,
+                    tickSize = tickSize,
+                    tickValue = tickVal,
+                    minVolume = minVol,
+                    maxVolume = maxVol,
+                    volumeStep = step,
+                    profitCurrency = profitCcy
+                )
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 }

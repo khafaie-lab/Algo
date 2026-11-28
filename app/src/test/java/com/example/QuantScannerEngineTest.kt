@@ -2,15 +2,26 @@ package com.example
 
 import com.example.network.ExchangeSource
 import com.example.network.GlobalOhlcvRepository
+import com.example.network.GoldMarketType
 import com.example.network.NobitexRepository
 import com.example.quant.QuantScannerEngine
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.util.Calendar
 import java.util.TimeZone
 import kotlin.math.abs
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class QuantScannerEngineTest {
 
     private fun buildTrendCandles(
@@ -462,12 +473,37 @@ class QuantScannerEngineTest {
 
     @Test
     fun `strict ExchangeSource rejects unsupported pairs without silent cross-exchange fallback`() = runBlocking {
-        val repo = GlobalOhlcvRepository(NobitexRepository())
+        val now = System.currentTimeMillis()
+        val binanceJson = buildString {
+            append("[")
+            for (i in 0 until 60) {
+                if (i > 0) append(",")
+                val openMs = now - (60 - i) * 3_600_000L
+                val p = 2640.0 + i * 0.5
+                append("""[$openMs,"$p","${p + 1.0}","${p - 1.0}","${p + 0.3}","25.0",${openMs + 3_599_999L}]""")
+            }
+            append("]")
+        }
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                val body = if (url.contains("binance.com")) binanceJson else "{}"
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(if (url.contains("binance.com")) 200 else 404)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val repo = GlobalOhlcvRepository(NobitexRepository(), httpClient = mockHttp)
 
         val goldOnNobitex = repo.fetchOhlcvCandles(
             asset = "XAU/USD",
             interval = "1h",
-            sourceFilter = ExchangeSource.NOBITEX
+            sourceFilter = ExchangeSource.NOBITEX,
+            nowMs = now
         )
         assertTrue(goldOnNobitex.isOffline)
         assertTrue(goldOnNobitex.candles.isEmpty())
@@ -476,16 +512,19 @@ class QuantScannerEngineTest {
         val goldOnBinance = repo.fetchOhlcvCandles(
             asset = "XAU/USD",
             interval = "1h",
-            sourceFilter = ExchangeSource.BINANCE
+            sourceFilter = ExchangeSource.BINANCE,
+            nowMs = now
         )
-        assertTrue(goldOnBinance.isOffline)
-        assertTrue(goldOnBinance.candles.isEmpty())
-        assertFalse(goldOnBinance.errorMessage.isNullOrBlank())
+        assertFalse(goldOnBinance.isOffline)
+        assertEquals(true, goldOnBinance.metadata?.isProxy)
+        assertEquals(GoldMarketType.CRYPTO_PROXY, goldOnBinance.metadata?.marketType)
+        assertEquals("PAXGUSDT", goldOnBinance.metadata?.actualSourceSymbol)
 
         val irtOnTwelveData = repo.fetchOhlcvCandles(
             asset = "USDT/IRT",
             interval = "1h",
-            sourceFilter = ExchangeSource.TWELVE_DATA
+            sourceFilter = ExchangeSource.TWELVE_DATA,
+            nowMs = now
         )
         assertTrue(irtOnTwelveData.isOffline)
         assertTrue(irtOnTwelveData.candles.isEmpty())

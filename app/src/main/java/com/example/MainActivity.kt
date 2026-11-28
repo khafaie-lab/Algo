@@ -4,8 +4,10 @@ import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -115,6 +117,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
     val context = LocalContext.current
 
     val candles by viewModel.candles.collectAsState()
+    val htfCandles by viewModel.htfCandles.collectAsState()
     val isLoadingCandles by viewModel.isLoadingCandles.collectAsState()
     val chartType by viewModel.chartType.collectAsState()
     val chartTimeframe by viewModel.chartTimeframe.collectAsState()
@@ -123,6 +126,16 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
     val showVolume by viewModel.showVolume.collectAsState()
     val tomanPrice by viewModel.tomanPrice.collectAsState()
     val chartEngineMode by viewModel.chartEngineMode.collectAsState()
+    val goldDiagnostics by viewModel.goldDiagnostics.collectAsState()
+    val isTestingGoldConnection by viewModel.isTestingGoldConnection.collectAsState()
+    val dukascopyImportMessage by viewModel.dukascopyImportMessage.collectAsState()
+    val goldMacroAlerts by viewModel.goldMacroAlerts.collectAsState()
+
+    val dukascopyPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { viewModel.importDukascopyHistoricalFile(it, chartTimeframe, context) }
+    }
 
     var showOrderDialog by remember { mutableStateOf(false) }
     var showOrderBookDialog by remember { mutableStateOf(false) }
@@ -155,6 +168,12 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
         userMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             userMessage = null
+        }
+    }
+
+    LaunchedEffect(dukascopyImportMessage) {
+        dukascopyImportMessage?.let { msg ->
+            userMessage = msg
         }
     }
 
@@ -250,6 +269,10 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     selectedExchangeSource = selectedExchangeSource,
                                     symbolFeedErrors = symbolFeedErrors,
                                     missingTwelveDataKey = showTwelveDataWarning,
+                                    goldDiagnostics = goldDiagnostics,
+                                    isTestingGoldConnection = isTestingGoldConnection,
+                                    dukascopyImportMessage = dukascopyImportMessage,
+                                    goldMacroAlerts = goldMacroAlerts,
                                     onSelectExchangeSource = { viewModel.setExchangeSource(it) },
                                     onOpenAddCrypto = { showAddCryptoDialog = true },
                                     onSelectAsset = { viewModel.selectAsset(it) },
@@ -264,6 +287,10 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     onQuickOrder = { sym ->
                                         viewModel.selectAsset(sym)
                                         showOrderDialog = true
+                                    },
+                                    onTestGoldConnection = { viewModel.runGoldDataConnectionTest() },
+                                    onImportDukascopyFile = {
+                                        dukascopyPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
                                     }
                                 )
                             }
@@ -274,6 +301,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     tomanPrice = tomanPrice,
                                     change = change,
                                     candles = candles,
+                                    htfCandles = htfCandles,
                                     isLoadingCandles = isLoadingCandles,
                                     chartType = chartType,
                                     chartTimeframe = chartTimeframe,
@@ -290,6 +318,9 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     activeFeedError = symbolFeedErrors[selectedAsset],
                                     missingTwelveDataKey = showTwelveDataWarning,
                                     quickExecutionStatus = quickExecutionStatus,
+                                    params = params,
+                                    goldDiagnostics = goldDiagnostics,
+                                    goldMacroAlerts = goldMacroAlerts,
                                     onSelectExchangeSource = { viewModel.setExchangeSource(it) },
                                     onToggleChartEngine = { viewModel.setChartEngineMode(it) },
                                     activeOpportunity = activeChartOpportunity,
@@ -324,6 +355,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     goldFeedError = symbolFeedErrors["XAU/USD"],
                                     missingTwelveDataKey = showTwelveDataWarning,
                                     quickExecutionStatus = quickExecutionStatus,
+                                    goldMacroAlerts = goldMacroAlerts,
                                     onSelectTimeframe = { viewModel.setScannerTimeframe(it) },
                                     onSelectDirection = { viewModel.setScannerDirectionFilter(it) },
                                     onRescan = { viewModel.runSmartScanner() },
@@ -394,6 +426,9 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                                     onUpdateAtr = { viewModel.setAtrMultiplier(it) },
                                     onUpdateTimeframe = { viewModel.setPreferredTimeframe(it) },
                                     onToggleRule = { viewModel.toggleRule(it) },
+                                    onUpdateGoldContractSpec = { viewModel.updateGoldContractSpec(it) },
+                                    onUpdateConfluenceWeights = { viewModel.updateConfluenceWeights(it) },
+                                    onUpdateBrokerOffset = { viewModel.updateBrokerServerOffsetMinutes(it) },
                                     onToggleLanguage = { viewModel.toggleLanguage() },
                                     onResetData = {
                                         viewModel.clearHistory()
@@ -558,7 +593,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                 currentParams = params,
                 backtestState = backtestLabState,
                 isFa = isFa,
-                onRunBacktest = { sym, tf, limit, minScore, atrMult, rr, dir ->
+                onRunBacktest = { sym, tf, limit, minScore, atrMult, rr, dir, costModel ->
                     viewModel.runInteractiveBacktest(
                         symbol = sym,
                         timeframe = tf,
@@ -566,7 +601,8 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                         minScoreThreshold = minScore,
                         atrMultiplier = atrMult,
                         targetRr = rr,
-                        directionFilter = dir
+                        directionFilter = dir,
+                        costModel = costModel
                     )
                 },
                 onCancelBacktest = {
@@ -608,6 +644,7 @@ fun QuantProAppRoot(viewModel: MarketDataViewModel = viewModel()) {
                 riskPercent = params.riskPerTradePercent,
                 advisorSetup = advisorSetup,
                 isFa = isFa,
+                customGoldSpec = params.goldContractSpecOverride,
                 onDismiss = { showOrderDialog = false },
                 onConfirmOrder = { dir, entryStr, slStr, tpStr, riskPct, lot ->
                     showOrderDialog = false

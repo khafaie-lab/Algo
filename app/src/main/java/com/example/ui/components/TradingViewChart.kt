@@ -152,7 +152,7 @@ fun TradingViewLiveChartCard(
             ExchangeSource.OKX -> "OKX:XAUTUSDT"
             ExchangeSource.BYBIT -> "BYBIT:XAUTUSDT"
             ExchangeSource.KUCOIN -> "KUCOIN:PAXGUSDT"
-            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA -> "OANDA:XAUUSD"
+            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA, ExchangeSource.OANDA, ExchangeSource.DUKASCOPY -> "OANDA:XAUUSD"
             else -> "BINANCE:PAXGUSDT"
         }
     }
@@ -574,7 +574,7 @@ private fun buildTradingViewEmbedUrl(
             ExchangeSource.OKX -> "OKX:XAUTUSDT"
             ExchangeSource.BYBIT -> "BYBIT:XAUTUSDT"
             ExchangeSource.KUCOIN -> "KUCOIN:PAXGUSDT"
-            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA -> "OANDA:XAUUSD"
+            ExchangeSource.META_API, ExchangeSource.TWELVE_DATA, ExchangeSource.OANDA, ExchangeSource.DUKASCOPY -> "OANDA:XAUUSD"
             else -> "BINANCE:PAXGUSDT"
         }
         cleanSym == "PAXG" -> "BINANCE:PAXGUSDT"

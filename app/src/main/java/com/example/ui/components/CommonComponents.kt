@@ -63,6 +63,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.network.DataFreshnessState
 import com.example.network.FreshnessStatus
+import com.example.quant.EditableContractSpec
 import com.example.quant.QuantScannerEngine
 import com.example.ui.theme.*
 import com.example.ui.screens.*
@@ -488,6 +489,20 @@ fun PositionRiskCalculatorDialog(
                                         fontFamily = FontFamily.Monospace
                                     )
                                 }
+                            }
+
+                            if (!isToman && (assetSymbol.contains("XAU", ignoreCase = true) || assetSymbol.equals("PAXG", ignoreCase = true))) {
+                                val goldSpec = QuantScannerEngine.instrumentSpecFor(assetSymbol)
+                                val mtLot = QuantScannerEngine.calculateMtLotSize(calcResult.totalRiskAmount, entry, sl, goldSpec)
+                                HorizontalDivider(color = Color(0x18FFFFFF))
+                                Text(
+                                    text = if (isFa) "لات استاندارد: ${String.format(Locale.US, "%.2f Lot", mtLot.clampedLots)} • تیک SL: ${String.format(Locale.US, "%.0f", mtLot.ticksAtStop)} • ریسک تئوری: $${String.format(Locale.US, "%.2f", mtLot.theoreticalRiskAccountCcy)} → واقعی پس از گردشدن: $${String.format(Locale.US, "%.2f", mtLot.postRoundingRiskAccountCcy)} (Tick=$${String.format(Locale.US, "%.2f", mtLot.tickValueUsed)}, Conv=${mtLot.conversionRateUsed})"
+                                    else "MT Lot: ${String.format(Locale.US, "%.2f Lot", mtLot.clampedLots)} • Ticks: ${String.format(Locale.US, "%.0f", mtLot.ticksAtStop)} • Theoretical: $${String.format(Locale.US, "%.2f", mtLot.theoreticalRiskAccountCcy)} → Post-Rounding: $${String.format(Locale.US, "%.2f", mtLot.postRoundingRiskAccountCcy)} (Tick=$${String.format(Locale.US, "%.2f", mtLot.tickValueUsed)}, Conv=${mtLot.conversionRateUsed})",
+                                    color = if (mtLot.isUnderMinLot) Amber300 else Slate300,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    lineHeight = 14.sp
+                                )
                             }
                         }
                     }
@@ -978,11 +993,12 @@ fun FrostedOrderExecutionDialog(
     riskPercent: Float,
     advisorSetup: AdvisorSetup?,
     isFa: Boolean,
+    customGoldSpec: EditableContractSpec = EditableContractSpec(),
     onDismiss: () -> Unit,
     onConfirmOrder: (direction: String, entryPrice: String, sl: String, tp1: String, riskPct: Float, lotSize: Double) -> Unit
 ) {
     val isToman = asset.contains("IRT") || currentPrice.contains("تومان")
-    val spec = remember(asset) { QuantScannerEngine.instrumentSpecFor(asset) }
+    val spec = remember(asset, customGoldSpec) { QuantScannerEngine.instrumentSpecFor(asset, customGoldSpec) }
     val isGold = spec.category == QuantScannerEngine.AssetCategory.FOREX_GOLD
 
     fun parseNumericPrice(raw: String?): Double? =
@@ -1167,14 +1183,22 @@ fun FrostedOrderExecutionDialog(
                         .padding(10.dp)
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        FrostedOrderParamRow(if (isFa) "مقدار ریسک (${selectedRiskPct}٪)" else "Risk Amount", fmtMoney(riskAmount), isFa)
+                        FrostedOrderParamRow(if (isFa) "ریسک تئوری (${selectedRiskPct}٪)" else "Theoretical Risk", fmtMoney(lotCalc.theoreticalRiskAccountCcy), isFa)
+                        FrostedOrderParamRow(if (isFa) "ریسک واقعی پس از گردشدن" else "Post-Rounding Risk (${lotCalc.accountCurrency})", fmtMoney(lotCalc.postRoundingRiskAccountCcy), isFa)
                         FrostedOrderParamRow(if (isFa) "نسبت R:R محاسبه‌شده" else "Computed R:R", rrText, isFa)
                         FrostedOrderParamRow(
-                            title = if (isFa) if (isGold) "حجم MT5 (استاندارد ۱۰۰ انس)" else "حجم پیشنهادی" else "Calculated Lot",
-                            value = if (isGold) "${String.format(Locale.US, "%.2f Lot", lotCalc.clampedLots)} (${String.format(Locale.US, "%.1f oz", lotCalc.clampedLots * 100.0)})"
+                            title = if (isFa) if (isGold) "حجم MT5 (${spec.contractSize.toInt()} انس)" else "حجم پیشنهادی" else "Calculated Lot",
+                            value = if (isGold) "${String.format(Locale.US, "%.2f Lot", lotCalc.clampedLots)} (${String.format(Locale.US, "%.1f oz", lotCalc.clampedLots * spec.contractSize)})"
                             else String.format(Locale.US, "%.2f Lot", lotCalc.clampedLots),
                             isFa = isFa
                         )
+                        if (isGold) {
+                            FrostedOrderParamRow(
+                                title = if (isFa) "تیک SL / ارزش تیک / نرخ تبدیل" else "SL Ticks / TickVal / Conv",
+                                value = "${String.format(Locale.US, "%.0f", lotCalc.ticksAtStop)}t • $${String.format(Locale.US, "%.2f", lotCalc.tickValueUsed)} • x${lotCalc.conversionRateUsed}",
+                                isFa = isFa
+                            )
+                        }
                     }
                 }
 

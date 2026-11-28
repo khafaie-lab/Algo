@@ -26,6 +26,8 @@ import com.example.StrategyParams
 import com.example.TradeRecord
 import com.example.network.DataFreshnessState
 import com.example.network.MetaTraderBridgeConfig
+import com.example.quant.ConfluenceGroupWeights
+import com.example.quant.EditableContractSpec
 import com.example.ui.theme.*
 
 @Composable
@@ -54,6 +56,9 @@ fun MoreView(
     onUpdateAtr: (Float) -> Unit,
     onUpdateTimeframe: (String) -> Unit,
     onToggleRule: (String) -> Unit,
+    onUpdateGoldContractSpec: (EditableContractSpec) -> Unit = {},
+    onUpdateConfluenceWeights: (ConfluenceGroupWeights) -> Unit = {},
+    onUpdateBrokerOffset: (Int) -> Unit = {},
     onToggleLanguage: () -> Unit,
     onResetData: () -> Unit
 ) {
@@ -185,7 +190,10 @@ fun MoreView(
                     onUpdateBalance = onUpdateBalance,
                     onUpdateAtr = onUpdateAtr,
                     onUpdateTimeframe = onUpdateTimeframe,
-                    onToggleRule = onToggleRule
+                    onToggleRule = onToggleRule,
+                    onUpdateGoldContractSpec = onUpdateGoldContractSpec,
+                    onUpdateConfluenceWeights = onUpdateConfluenceWeights,
+                    onUpdateBrokerOffset = onUpdateBrokerOffset
                 )
                 "ABOUT" -> AboutGuideView(
                     authorProfile = authorProfile,
